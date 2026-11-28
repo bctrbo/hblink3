@@ -91,6 +91,7 @@ class World:
 
         bridge.UNIT_MAP = {}
         bridge.UNIT = list(unit_systems or [])
+        bridge.SCHEDULES = []
 
         # Build the BRIDGES structure and indexes from the supplied spec.
         bridge.BRIDGES = bridge.make_bridges(bridges)

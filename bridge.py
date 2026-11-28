@@ -33,6 +33,7 @@ This program currently only works with group voice calls.
 # Python modules we need
 import sys
 from bitarray import bitarray
+from datetime import datetime, timezone
 from time import time
 import importlib.util
 import asyncio
@@ -43,6 +44,7 @@ from dmr_utils3.utils import bytes_3, int_id, get_alias
 from dmr_utils3 import decode, bptc, const
 import config
 import log
+import schedules
 from const import *
 # The module needs logging, but handlers, etc. are controlled by the parent
 import logging
@@ -64,6 +66,8 @@ __email__      = 'n0mjs@me.com'
 # target system for a unit is identified
 # format 'unit_id': ('SYSTEM', time)
 UNIT_MAP = {}
+# rules.py's SCHEDULES (schedules.py): part-time members held on for a window.
+SCHEDULES = []
 
 # Routing indexes derived from BRIDGES once at startup by index_bridges(). They
 # turn the per-frame "which bridges does this source feed?" question into an O(1)
@@ -249,14 +253,24 @@ def rebuild_bridges(_rules_module, _old_bridges):
     return _new, _kept
 
 
+def load_schedules(_rules_module):
+    # rules.py's optional SCHEDULES (schedules.py): a bad list is a bad rules file.
+    _sched = list(getattr(_rules_module, 'SCHEDULES', []) or [])
+    _errs = schedules.check(_sched, {s for s in CONFIG['SYSTEMS'] if CONFIG['SYSTEMS'][s]['ENABLED']})
+    if _errs:
+        sys.exit('ERROR: SCHEDULES in rules.py: ' + '; '.join(_errs))
+    return _sched
+
+
 def reload_rules(_path=None):
-    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT
+    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES
     _path = _path or cli_args.RULES_FILE
     try:
         _module = load_rules_module(_path)
         _new, _kept = rebuild_bridges(_module, BRIDGES)
         _src, _by = index_bridges(_new)
         _unit = _module.UNIT
+        _sched = load_schedules(_module)
     except SystemExit as _exc:
         logger.error('(ROUTER) RULES RELOAD FAILED: %s -- keeping the previous rules', _exc)
         return False
@@ -264,9 +278,10 @@ def reload_rules(_path=None):
         logger.error('(ROUTER) RULES RELOAD FAILED: %s: %s -- keeping the previous rules',
                      type(_exc).__name__, _exc)
         return False
-    BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT = _new, _src, _by, _unit
-    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over',
-                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept)
+    BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES = _new, _src, _by, _unit, _sched
+    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules',
+                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched))
+    apply_schedules(time())               # a window already open takes effect now, not next pass
     if report_server is not None:
         try:
             report_server.send_bridge()
@@ -276,11 +291,44 @@ def reload_rules(_path=None):
 
 
 # Run this every minute for rule timer updates
+def apply_schedules(_now):
+    # SCHEDULES (schedules.py): while a window is open, hold its part-time member ACTIVE
+    # with TIMER at least the window's end. Runs before the timeouts in each pass, so a
+    # keyup in the window (TIMER = now + TIMEOUT) never lets it lapse early; afterwards
+    # the member is plain part time, dropping TIMEOUT after the last keyup. True: a member
+    # was switched on.
+    _changed = False
+    for _s in SCHEDULES:
+        try:
+            _end = schedules.window_end(_s, _now)
+        except Exception as _exc:
+            logger.error('(ROUTER) SCHEDULE %s skipped: %s: %s', _s.get('NAME') or _s.get('TGID'), type(_exc).__name__, _exc)
+            continue
+        if _end is None:
+            continue
+        _tgid = bytes_3(_s['TGID'])
+        for _bridge in BRIDGES:
+            for _system in BRIDGES[_bridge]:
+                if (_system['SYSTEM'] != _s['SYSTEM'] or _system['TS'] != _s['TS']
+                        or _system['TGID'] != _tgid or _system['TO_TYPE'] != 'ON'):
+                    continue
+                if not _system['ACTIVE']:
+                    _system['ACTIVE'] = True
+                    _system['TIMER'] = _end
+                    _changed = True
+                    logger.info('(ROUTER) Conference Bridge SCHEDULE: ACTIVATE System: %s, Bridge: %s, TS: %s, TGID: %s, until %s (%s)',
+                                _system['SYSTEM'], _bridge, _system['TS'], _s['TGID'],
+                                datetime.fromtimestamp(_end, timezone.utc).strftime('%Y-%m-%d %H:%M UTC'), _s.get('NAME', ''))
+                elif _system['TIMER'] < _end:
+                    _system['TIMER'] = _end
+    return _changed
+
+
 def rule_timer_loop():
     global UNIT_MAP
     logger.debug('(ROUTER) routerHBP Rule timer loop started')
     _now = time()
-    _changed = False
+    _changed = apply_schedules(_now)
 
     for _bridge in BRIDGES:
         for _system in BRIDGES[_bridge]:
@@ -1301,6 +1349,10 @@ if __name__ == '__main__':
 
     # Get rule parameter for private calls
     UNIT = rules_module.UNIT
+
+    # Scheduled talkgroups (optional; schedules.py)
+    SCHEDULES = load_schedules(rules_module)
+    logger.info('(ROUTER) %s talkgroup schedule(s) loaded', len(SCHEDULES))
 
     # The asyncio entry point: signal handling, reporting, a UDP endpoint for each
     # enabled system, and the rule-timer / stream-trimmer periodic tasks.
