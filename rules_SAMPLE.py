@@ -76,3 +76,18 @@ if __name__ == '__main__':
     pprint(BRIDGES)
     pprint(OBP_BRIDGES)
     print(UNIT)
+
+'''
+BLOCKS (optional, ve7cnc fork; blocks.py): source radio IDs dropped where they enter this
+core -- never routed to any other system -- and reported as a 'stream_blocked' event
+instead of a call. Reloaded on SIGHUP with the rest of this file.
+
+    ID       an int naming the block, reported with each blocked call
+    SRC      inclusive (first, last) source ID ranges, 1..16777215
+    SYSTEMS  the systems whose ingress it applies to; [] = every system
+    UNTIL    Unix time the block ends, or None for permanent (ignored once past)
+'''
+BLOCKS = [
+#   {'ID': 1, 'SRC': [(3120101, 3120101)], 'SYSTEMS': [], 'UNTIL': None},
+#   {'ID': 2, 'SRC': [(3129000, 3129099)], 'SYSTEMS': ['MASTER-1'], 'UNTIL': 1767225600},
+]

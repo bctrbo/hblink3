@@ -45,6 +45,7 @@ from dmr_utils3 import decode, bptc, const
 import config
 import log
 import schedules
+import blocks
 from const import *
 # The module needs logging, but handlers, etc. are controlled by the parent
 import logging
@@ -68,6 +69,8 @@ __email__      = 'n0mjs@me.com'
 UNIT_MAP = {}
 # rules.py's SCHEDULES (schedules.py): part-time members held on for a window.
 SCHEDULES = []
+# rules.py's BLOCKS (blocks.py): source IDs dropped where they enter, compiled for lookup.
+BLOCKS = blocks.Table()
 
 # Routing indexes derived from BRIDGES once at startup by index_bridges(). They
 # turn the per-frame "which bridges does this source feed?" question into an O(1)
@@ -262,8 +265,17 @@ def load_schedules(_rules_module):
     return _sched
 
 
+def load_blocks(_rules_module):
+    # rules.py's optional BLOCKS (blocks.py): a bad list is a bad rules file.
+    _blocks = list(getattr(_rules_module, 'BLOCKS', []) or [])
+    _errs = blocks.check(_blocks, set(CONFIG['SYSTEMS']))
+    if _errs:
+        sys.exit('ERROR: BLOCKS in rules.py: ' + '; '.join(_errs))
+    return blocks.Table(_blocks)
+
+
 def reload_rules(_path=None):
-    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES
+    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS
     _path = _path or cli_args.RULES_FILE
     try:
         _module = load_rules_module(_path)
@@ -271,6 +283,7 @@ def reload_rules(_path=None):
         _src, _by = index_bridges(_new)
         _unit = _module.UNIT
         _sched = load_schedules(_module)
+        _blocks = load_blocks(_module)
     except SystemExit as _exc:
         logger.error('(ROUTER) RULES RELOAD FAILED: %s -- keeping the previous rules', _exc)
         return False
@@ -278,9 +291,9 @@ def reload_rules(_path=None):
         logger.error('(ROUTER) RULES RELOAD FAILED: %s: %s -- keeping the previous rules',
                      type(_exc).__name__, _exc)
         return False
-    BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES = _new, _src, _by, _unit, _sched
-    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules',
-                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched))
+    BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS = _new, _src, _by, _unit, _sched, _blocks
+    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules, %s blocks',
+                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched), len(_blocks))
     apply_schedules(time())               # a window already open takes effect now, not next pass
     if report_server is not None:
         try:
@@ -385,6 +398,7 @@ def stream_trimmer_loop():
     # Runs once a second -- intentionally silent per-pass; it only logs when it
     # actually times out a stream.
     _now = time()
+    trim_blocked(_now)
 
     for system in systems:
         # HBP systems, server and outbound
@@ -453,12 +467,82 @@ def event_extras(*_fields):
     return ''.join(',' + x for x in _f)
 
 
+# ---- blocked source IDs (rules.py BLOCKS, blocks.py) ----
+# Checked on every frame a system receives, before anything else in the routing core: a
+# stream from a blocked ID is held in the router's BLOCKED table for its whole length and
+# never handed to a target, so it reaches no other system. A stream already being routed
+# when its block arrives (a reload mid-call) stops there; its RX state times out as usual.
+# A blocked stream stays blocked to its end, even if the block lifts meanwhile.
+#
+# Reported as a 'stream_blocked' event (phase start / end), never as a call: the call
+# event vocabulary treats an unknown action as an END, and a blocked key-up is not a call.
+BLOCKED_TIMEOUT = 5.0        # seconds without a frame before a blocked stream is closed
+
+
+def check_blocked(_router, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id):
+    if _call_type not in ('group', 'unit'):
+        return False
+    _held = _router.BLOCKED.get(_stream_id)
+    if _held is None:
+        if not BLOCKS:
+            return False
+        _now = time()
+        _rule = BLOCKS.match(_router._system, int_id(_rf_src), _now)
+        if _rule is None:
+            return False
+        _held = _router.BLOCKED[_stream_id] = {
+            'RULE': _rule, 'START': _now, 'LAST': _now, 'PEER': _peer_id, 'RFS': _rf_src,
+            'DST': _dst_id, 'SLOT': _slot, 'TYPE': 'UNIT' if _call_type == 'unit' else 'GROUP'}
+        logger.info('(%s) *CALL BLOCKED* STREAM ID: %s SUB: %s (%s) %s %s, TS %s, BLOCK %s',
+                    _router._system, int_id(_stream_id), get_alias(_rf_src, subscriber_ids), int_id(_rf_src),
+                    'UNIT' if _call_type == 'unit' else 'TGID', int_id(_dst_id), _slot, _rule)
+        report_blocked(_router, _stream_id, _held, 'start')
+    else:
+        _held['LAST'] = time()
+    if _frame_type == HBPF_DATA_SYNC and _dtype_vseq == HBPF_SLT_VTERM:
+        _router.BLOCKED.pop(_stream_id, None)
+        logger.info('(%s) *BLOCKED CALL END* STREAM ID: %s SUB: %s, Duration: %.2f',
+                    _router._system, int_id(_stream_id), int_id(_rf_src), _held['LAST'] - _held['START'])
+        report_blocked(_router, _stream_id, _held, 'end')
+    return True
+
+
+def report_blocked(_router, _stream_id, _held, _phase, _why='terminator'):
+    if not CONFIG['REPORTS']['REPORT'] or _router._report is None:
+        return
+    _evt = {'type': 'stream_blocked', 'phase': _phase,
+            'call_type': _held['TYPE'] + ' VOICE', 'trx': 'RX', 'system': _router._system,
+            'stream_id': int_id(_stream_id), 'peer': int_id(_held['PEER']), 'src': int_id(_held['RFS']),
+            'slot': _held['SLOT'], 'dst': int_id(_held['DST']), 'block': _held['RULE']}
+    if _phase == 'end':
+        _evt['duration'] = round(_held['LAST'] - _held['START'], 2)
+        _evt['why'] = _why
+    try:
+        _router._report.send_blocked(_evt)
+    except Exception:
+        logger.exception('(REPORT) blocked-call event not sent')
+
+
+def trim_blocked(_now):
+    # Close blocked streams that stopped without a terminator (stream_trimmer_loop).
+    for _name, _router in systems.items():
+        _blocked = getattr(_router, 'BLOCKED', None)
+        if not _blocked:
+            continue
+        for _sid in [k for k, v in _blocked.items() if v['LAST'] < _now - BLOCKED_TIMEOUT]:
+            _held = _blocked.pop(_sid)
+            logger.info('(%s) *BLOCKED CALL TIME OUT* STREAM ID: %s SUB: %s, Duration: %.2f',
+                        _name, int_id(_sid), int_id(_held['RFS']), _held['LAST'] - _held['START'])
+            report_blocked(_router, _sid, _held, 'end', 'timeout')
+
+
 class routerOBP(OPENBRIDGE):
 
     def __init__(self, _name, _config, _report):
         OPENBRIDGE.__init__(self, _name, _config, _report)
         self.name = _name
         self.STATUS = {}
+        self.BLOCKED = {}           # stream id -> a blocked stream (check_blocked)
         
         # list of self._targets for unit (subscriber, private) calls
         self._targets = []
@@ -706,6 +790,8 @@ class routerOBP(OPENBRIDGE):
             _target_status.pop(_stream_id)
 
     def dmrd_received(self, _peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+        if check_blocked(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id):
+            return
 
         if _call_type == 'group':
             self.group_received(_peer_id, _rf_src, _dst_id, _seq, _slot, _frame_type, _dtype_vseq, _stream_id, _data)
@@ -727,6 +813,7 @@ class routerHBP(HBSYSTEM):
     def __init__(self, _name, _config, _report):
         HBSYSTEM.__init__(self, _name, _config, _report)
         self.name = _name
+        self.BLOCKED = {}           # stream id -> a blocked stream (check_blocked)
 
         # list of self._targets for unit (subscriber, private) calls
         self._targets = []
@@ -1204,6 +1291,8 @@ class routerHBP(HBSYSTEM):
         self.send_system(_data)
 
     def dmrd_received(self, _peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+        if check_blocked(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id):
+            return
         if _call_type == 'group':
             self.group_received(_peer_id, _rf_src, _dst_id, _seq, _slot, _frame_type, _dtype_vseq, _stream_id, _data)
         elif _call_type == 'unit':
@@ -1241,6 +1330,10 @@ class BridgeReportServer(ReportServer):
 
     def send_bridge(self):
         self._send_json({'type': 'bridges', 'bridges': json_bridges(BRIDGES)})
+
+    def send_blocked(self, _event):
+        # A blocked key-up (check_blocked): its own event type, never a stream event.
+        self._send_json(_event)
 
     def send_bridge_event(self, _data):
         # Call sites pass a CSV string; convert to a JSON stream event.
@@ -1353,6 +1446,10 @@ if __name__ == '__main__':
     # Scheduled talkgroups (optional; schedules.py)
     SCHEDULES = load_schedules(rules_module)
     logger.info('(ROUTER) %s talkgroup schedule(s) loaded', len(SCHEDULES))
+
+    # Blocked source IDs (optional; blocks.py)
+    BLOCKS = load_blocks(rules_module)
+    logger.info('(ROUTER) %s block(s) loaded', len(BLOCKS))
 
     # The asyncio entry point: signal handling, reporting, a UDP endpoint for each
     # enabled system, and the rule-timer / stream-trimmer periodic tasks.
