@@ -46,6 +46,7 @@ import config
 import log
 import schedules
 import blocks
+import data_routes
 from const import *
 # The module needs logging, but handlers, etc. are controlled by the parent
 import logging
@@ -71,6 +72,8 @@ UNIT_MAP = {}
 SCHEDULES = []
 # rules.py's BLOCKS (blocks.py): source IDs dropped where they enter, compiled for lookup.
 BLOCKS = blocks.Table()
+# rules.py's DATA_ROUTES (data_routes.py): data calls handed one way to a data service.
+DATA_ROUTES = data_routes.Table()
 
 # Routing indexes derived from BRIDGES once at startup by index_bridges(). They
 # turn the per-frame "which bridges does this source feed?" question into an O(1)
@@ -274,8 +277,18 @@ def load_blocks(_rules_module):
     return blocks.Table(_blocks)
 
 
+def load_data_routes(_rules_module):
+    # rules.py's optional DATA_ROUTES (data_routes.py): a bad list is a bad rules file.
+    _routes = list(getattr(_rules_module, 'DATA_ROUTES', []) or [])
+    _servers = {s for s in CONFIG['SYSTEMS'] if CONFIG['SYSTEMS'][s]['MODE'] == 'SERVER'}
+    _errs = data_routes.check(_routes, _servers)
+    if _errs:
+        sys.exit('ERROR: DATA_ROUTES in rules.py: ' + '; '.join(_errs))
+    return data_routes.Table(_routes)
+
+
 def reload_rules(_path=None):
-    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS
+    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS, DATA_ROUTES
     _path = _path or cli_args.RULES_FILE
     try:
         _module = load_rules_module(_path)
@@ -284,6 +297,7 @@ def reload_rules(_path=None):
         _unit = _module.UNIT
         _sched = load_schedules(_module)
         _blocks = load_blocks(_module)
+        _droutes = load_data_routes(_module)
     except SystemExit as _exc:
         logger.error('(ROUTER) RULES RELOAD FAILED: %s -- keeping the previous rules', _exc)
         return False
@@ -292,8 +306,9 @@ def reload_rules(_path=None):
                      type(_exc).__name__, _exc)
         return False
     BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS = _new, _src, _by, _unit, _sched, _blocks
-    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules, %s blocks',
-                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched), len(_blocks))
+    DATA_ROUTES = _droutes
+    logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules, %s blocks, %s data routes',
+                _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched), len(_blocks), len(_droutes))
     apply_schedules(time())               # a window already open takes effect now, not next pass
     if report_server is not None:
         try:
@@ -399,6 +414,7 @@ def stream_trimmer_loop():
     # actually times out a stream.
     _now = time()
     trim_blocked(_now)
+    trim_data(_now)
 
     for system in systems:
         # HBP systems, server and outbound
@@ -536,6 +552,77 @@ def trim_blocked(_now):
             report_blocked(_router, _sid, _held, 'end', 'timeout')
 
 
+# ---- one-way data routes (rules.py DATA_ROUTES, data_routes.py) ----
+# A data call to a routed destination is handed, frame for frame and unchanged, to the
+# one SERVER system named (a data service logged in there) and to nothing else: it never
+# enters the conference bridges, the private-call map or the in-band signalling. Data has
+# no terminator, so a stream ends after DATA_TIMEOUT seconds without a frame. Reported as
+# ordinary stream events with call type 'GROUP DATA' / 'UNIT DATA', so the monitor can
+# tell data from voice.
+DATA_TIMEOUT = 2.0
+
+
+def is_data_frame(_frame_type, _dtype_vseq):
+    # A data-sync frame that is not a voice LC header or terminator: CSBK (preamble),
+    # data header, rate 1/2, 3/4 or 1 data blocks, and the like.
+    return _frame_type == HBPF_DATA_SYNC and _dtype_vseq not in (HBPF_SLT_VHEAD, HBPF_SLT_VTERM)
+
+
+def route_data(_router, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+    if _call_type not in ('group', 'unit'):
+        return False
+    _held = _router.DATA_STREAMS.get(_stream_id)
+    if _held is None:
+        if not DATA_ROUTES:
+            return False
+        _to = DATA_ROUTES.match(_router._system, int_id(_dst_id), _call_type, _slot)
+        if _to is None:
+            return False
+        _now = time()
+        _held = _router.DATA_STREAMS[_stream_id] = {
+            'TO': _to, 'START': _now, 'LAST': _now, 'PEER': _peer_id, 'RFS': _rf_src,
+            'DST': _dst_id, 'SLOT': _slot, 'FRAMES': 0,
+            'TYPE': 'UNIT DATA' if _call_type == 'unit' else 'GROUP DATA'}
+        logger.info('(%s) *DATA ROUTED* STREAM ID: %s SUB: %s (%s) %s %s, TS %s -> %s',
+                    _router._system, int_id(_stream_id), get_alias(_rf_src, subscriber_ids), int_id(_rf_src),
+                    'UNIT' if _call_type == 'unit' else 'TGID', int_id(_dst_id), _slot, _to)
+        report_data(_router, _stream_id, _held, 'START')
+    _held['LAST'] = time()
+    _held['FRAMES'] += 1
+    _target = systems.get(_held['TO'])
+    if _target is not None:
+        _target.send_system(_data)
+    return True
+
+
+def report_data(_router, _stream_id, _held, _action):
+    if not CONFIG['REPORTS']['REPORT'] or _router._report is None:
+        return
+    _csv = '{},{},RX,{},{},{},{},{},{}'.format(
+        _held['TYPE'], _action, _router._system, int_id(_stream_id), int_id(_held['PEER']),
+        int_id(_held['RFS']), _held['SLOT'], int_id(_held['DST']))
+    if _action == 'END':
+        _csv += ',{:.2f}'.format(_held['LAST'] - _held['START'])
+    try:
+        _router._report.send_bridge_event(_csv.encode(encoding='utf-8', errors='ignore'))
+    except Exception:
+        logger.exception('(REPORT) data-call event not sent')
+
+
+def trim_data(_now):
+    # Close data streams quiet for DATA_TIMEOUT (stream_trimmer_loop).
+    for _name, _router in systems.items():
+        _streams = getattr(_router, 'DATA_STREAMS', None)
+        if not _streams:
+            continue
+        for _sid in [k for k, v in _streams.items() if v['LAST'] < _now - DATA_TIMEOUT]:
+            _held = _streams.pop(_sid)
+            logger.info('(%s) *DATA END* STREAM ID: %s SUB: %s -> %s, %s frames, Duration: %.2f',
+                        _name, int_id(_sid), int_id(_held['RFS']), _held['TO'], _held['FRAMES'],
+                        _held['LAST'] - _held['START'])
+            report_data(_router, _sid, _held, 'END')
+
+
 class routerOBP(OPENBRIDGE):
 
     def __init__(self, _name, _config, _report):
@@ -543,6 +630,7 @@ class routerOBP(OPENBRIDGE):
         self.name = _name
         self.STATUS = {}
         self.BLOCKED = {}           # stream id -> a blocked stream (check_blocked)
+        self.DATA_STREAMS = {}      # stream id -> a data call being handed to a data service (route_data)
         
         # list of self._targets for unit (subscriber, private) calls
         self._targets = []
@@ -792,6 +880,8 @@ class routerOBP(OPENBRIDGE):
     def dmrd_received(self, _peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
         if check_blocked(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id):
             return
+        if route_data(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+            return
 
         if _call_type == 'group':
             self.group_received(_peer_id, _rf_src, _dst_id, _seq, _slot, _frame_type, _dtype_vseq, _stream_id, _data)
@@ -814,6 +904,7 @@ class routerHBP(HBSYSTEM):
         HBSYSTEM.__init__(self, _name, _config, _report)
         self.name = _name
         self.BLOCKED = {}           # stream id -> a blocked stream (check_blocked)
+        self.DATA_STREAMS = {}      # stream id -> a data call being handed to a data service (route_data)
 
         # list of self._targets for unit (subscriber, private) calls
         self._targets = []
@@ -966,7 +1057,9 @@ class routerHBP(HBSYSTEM):
             # This is a new call stream
             self.STATUS[_slot]['RX_START'] = pkt_time
             self.STATUS[_slot]['RX_TERMINATED'] = False
-            self.STATUS[_slot]['RX_CT'] = 'GROUP VOICE'
+            # A stream that starts with data (CSBK preamble, data header) is a data call,
+            # not voice: reported as GROUP DATA so the monitor can tell them apart.
+            self.STATUS[_slot]['RX_CT'] = 'GROUP DATA' if is_data_frame(_frame_type, _dtype_vseq) else 'GROUP VOICE'
             self.STATUS[_slot]['RX_RSSI_SUM'] = 0
             self.STATUS[_slot]['RX_RSSI_N'] = 0
             self.STATUS[_slot]['RX_RSSI_CUR'] = 0
@@ -975,7 +1068,7 @@ class routerHBP(HBSYSTEM):
             logger.info('(%s) *GROUP CALL START* STREAM ID: %s SUB: %s (%s) PEER: %s (%s) TGID %s (%s), TS %s', \
                     self._system, int_id(_stream_id), get_alias(_rf_src, subscriber_ids), int_id(_rf_src), get_alias(_peer_id, peer_ids), int_id(_peer_id), get_alias(_dst_id, talkgroup_ids), int_id(_dst_id), _slot)
             if CONFIG['REPORTS']['REPORT']:
-                self._report.send_bridge_event('GROUP VOICE,START,RX,{},{},{},{},{},{}'.format(self._system, int_id(_stream_id), int_id(_peer_id), int_id(_rf_src), _slot, int_id(_dst_id)).encode(encoding='utf-8', errors='ignore'))
+                self._report.send_bridge_event('{},START,RX,{},{},{},{},{},{}'.format(self.STATUS[_slot]['RX_CT'], self._system, int_id(_stream_id), int_id(_peer_id), int_id(_rf_src), _slot, int_id(_dst_id)).encode(encoding='utf-8', errors='ignore'))
 
             # If we can, use the LC from the voice header as to keep all options intact
             if _frame_type == HBPF_DATA_SYNC and _dtype_vseq == HBPF_SLT_VHEAD:
@@ -1293,6 +1386,8 @@ class routerHBP(HBSYSTEM):
     def dmrd_received(self, _peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
         if check_blocked(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id):
             return
+        if route_data(self, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+            return
         if _call_type == 'group':
             self.group_received(_peer_id, _rf_src, _dst_id, _seq, _slot, _frame_type, _dtype_vseq, _stream_id, _data)
         elif _call_type == 'unit':
@@ -1450,6 +1545,10 @@ if __name__ == '__main__':
     # Blocked source IDs (optional; blocks.py)
     BLOCKS = load_blocks(rules_module)
     logger.info('(ROUTER) %s block(s) loaded', len(BLOCKS))
+
+    # One-way data routes (optional; data_routes.py)
+    DATA_ROUTES = load_data_routes(rules_module)
+    logger.info('(ROUTER) %s data route(s) loaded', len(DATA_ROUTES))
 
     # The asyncio entry point: signal handling, reporting, a UDP endpoint for each
     # enabled system, and the rule-timer / stream-trimmer periodic tasks.
