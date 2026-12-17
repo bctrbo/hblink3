@@ -174,7 +174,9 @@ class TestObpReceiveTrailer(unittest.TestCase):
         obp, sc, got = self._obp(True)
         body = mk_dmrd(0, SRC, TG, PEER, 1, 'group', _FT_DATA_SYNC, _VTERM, SID)[:53]
         obp.datagram_received(self._pkt(sc, body), sc['TARGET_SOCK'])
-        self.assertEqual([len(d) for d in got], [53])
+        # Padded to the 55-byte HBP form with a "no reading" trailer (upstream 4b57828).
+        self.assertEqual([len(d) for d in got], [55])
+        self.assertEqual(got[0][53:55], b'\x00\x00')
 
     def test_75_byte_rejected_without_trailer(self):
         obp, sc, got = self._obp(False)

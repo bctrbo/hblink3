@@ -113,6 +113,127 @@ def acl_build(_acl, _max):
     ends = tuple(r[1] for r in merged)
     return (action, frozenset(singles), starts, ends)
 
+# Read the optional XLX_MODULE field for an OUTBOUND system. Presence of this
+# field is what marks a system as an XLX reflector connection -- there is no
+# separate mode or boolean, because XLX's DMR interface *is* the homebrew protocol
+# and needs no special handling beyond one link packet at connect.
+#
+# Returns the module letter as an uppercase str, or '' if the system is not XLX.
+# Note that a stock xlxd is built with NB_OF_MODULES = 10 (modules A-J); asking for
+# a module the reflector does not have produces no link and no error message of any
+# kind, so the value is validated here for form only.
+# RPTC config blob field encoders, for a system in OUTBOUND mode (where HBlink3
+# is the client sending the blob). Padding per DMRGateway's config-blob sprintf
+#   "%-8.8s%09u%09u%02u%02u%8.8s%9.9s%03d%-20.20s%-19.19s%c%-124.124s%-40.40s%-40.40s":
+# text left-justified/space, numerics right-justified/zero, lat-long
+# right-justified/space. Never NUL -- a server slices the blob positionally, so
+# NUL padding connects but leaves NULs in fields consumers read as text.
+# Overlong values truncate to the field width, as the ".N" precision does.
+
+def _pad_text(_value, _width):
+    """Left-justified, space-filled -- "%-N.Ns" (callsign, location, url, ...)."""
+    return bytes(_value, 'utf-8')[:_width].ljust(_width)
+
+def _pad_num(_value, _width):
+    """Right-justified, zero-filled -- "%0Nu" (frequencies, power, cc, height)."""
+    return bytes(_value, 'utf-8')[:_width].rjust(_width, b'0')
+
+def _pad_decimal(_value, _width):
+    """Right-justified, space-filled -- "%N.Ns" (latitude, longitude)."""
+    return bytes(_value, 'utf-8')[:_width].rjust(_width)
+
+def _parse_xlx_module(_config, _section):
+    if not _config.has_option(_section, 'XLX_MODULE'):
+        return ''
+    _module = _config.get(_section, 'XLX_MODULE').strip().upper()
+    if not _module:
+        return ''
+    if len(_module) != 1 or not ('A' <= _module <= 'Z'):
+        sys.exit('XLX CONFIGURATION ERROR: XLX_MODULE for system "{}" must be a single '
+                 'letter A-Z, got "{}". Module numbers (4001-4026) are not accepted -- '
+                 'the talkgroup is derived from the letter.'.format(_section, _module))
+    return _module
+
+# The XLX fields as the pre-2026 HBlink spelled them: MODE: XLXPEER and a numeric
+# XLXMODULE. An unknown option is otherwise ignored, so a migrated stanza would log
+# in normally and never send a link, leaving the system connected with no module.
+def _reject_legacy_xlx(_config, _section):
+    if _config.has_option(_section, 'XLXMODULE') or _config.get(_section, 'MODE') == 'XLXPEER':
+        sys.exit('XLX CONFIGURATION ERROR: system "{}" uses the old XLX settings. MODE: XLXPEER '
+                 'and XLXMODULE are no longer read. Use MODE: OUTBOUND and XLX_MODULE with the '
+                 'module letter (XLXMODULE: 4004 is XLX_MODULE: D), and map the system to a bridge '
+                 'in XLX_BRIDGES in rules.py. See hblink-SAMPLE.cfg.'.format(_section))
+
+# Checks on an XLX system that need its finished config.
+#
+# XLX_MODULE is only meaningful on an OUTBOUND system: it is a client-side link
+# sent to an upstream reflector. Catch it on any other mode rather than silently
+# ignoring it, since a misplaced field would otherwise look like it took effect.
+#
+# LOOSE must be True. xlxd's RPTACK carries no radio ID, so strict validation resets
+# the login after RPTK -- by which point xlxd has already added the client, and it
+# shows on the reflector as connected with no module.
+#
+# RADIO_ID is the source of the link call, and a DMRD source field is 3 bytes. A
+# larger ID (a 9-digit ID with an ESSID) cannot be sent. Shortening it would not
+# help, since xlxd looks up the login ID exactly as given in its DMR ID database.
+XLX_RADIO_ID_MAX = 0xFFFFFF
+
+def _validate_xlx_systems(_systems):
+    for _system, _sysconfig in _systems.items():
+        if not _sysconfig.get('XLX_MODULE'):
+            continue
+        if _sysconfig['MODE'] != 'OUTBOUND':
+            sys.exit('XLX CONFIGURATION ERROR: system "{}" is MODE {} but sets XLX_MODULE. '
+                     'XLX connections must be MODE: OUTBOUND.'.format(_system, _sysconfig['MODE']))
+        if not _sysconfig['LOOSE']:
+            sys.exit('XLX CONFIGURATION ERROR: system "{}" sets XLX_MODULE but has LOOSE: False. '
+                     'xlxd\'s login replies carry no radio ID, so XLX connections must use '
+                     'LOOSE: True.'.format(_system))
+        _radio_id = int.from_bytes(_sysconfig['RADIO_ID'], 'big')
+        if _radio_id > XLX_RADIO_ID_MAX:
+            sys.exit('XLX CONFIGURATION ERROR: RADIO_ID {} for system "{}" is too large; the '
+                     'maximum is {}. Use the registered DMR ID without an ESSID suffix.'
+                     .format(_radio_id, _system, XLX_RADIO_ID_MAX))
+
+OBP_PASSPHRASE_MAX = 80
+
+def _parse_obp_passphrase(_config, _section):
+    _passphrase = _config.get(_section, 'PASSPHRASE')
+    if len(_passphrase) > OBP_PASSPHRASE_MAX:
+        sys.exit('OPENBRIDGE CONFIGURATION ERROR: PASSPHRASE for system "{}" is {} characters; '
+                 'the maximum is {}.'.format(_section, len(_passphrase), OBP_PASSPHRASE_MAX))
+    return bytes(_passphrase, 'utf-8')
+
+# LOGIN on a SERVER system: how its repeaters log in. HBP (the default) is the
+# homebrew login: RPTL, a salted SHA256 of PASSPHRASE in RPTK, RPTC, then RPTPING.
+# DMRC accepts MMDVMHost's DMRGateway link instead: an unauthenticated "DMRC"
+# config packet every 10 s and nothing else. It has no password and no challenge,
+# so it is discouraged; see CONFIGURING.md. A system is one or the other, never
+# both, so repeaters that log in with a password never share a system with
+# repeaters that do not.
+LOGIN_TYPES = ('HBP', 'DMRC')
+
+def _parse_login(_config, _section):
+    _mode = _config.get(_section, 'MODE')
+    if not _config.has_option(_section, 'LOGIN'):
+        return 'HBP'
+    _login = _config.get(_section, 'LOGIN').strip().upper()
+    if _mode != 'SERVER':
+        sys.exit('CONFIGURATION ERROR: system "{}" is MODE {} but sets LOGIN. LOGIN is only '
+                 'read on a MODE: SERVER system.'.format(_section, _mode))
+    if _login not in LOGIN_TYPES:
+        sys.exit('CONFIGURATION ERROR: LOGIN for system "{}" is "{}"; it must be HBP or DMRC.'
+                 .format(_section, _config.get(_section, 'LOGIN')))
+    return _login
+
+# True when a built REG_ACL is a PERMIT list that names peers, rather than one that
+# admits every peer ID (PERMIT:ALL, an empty ACL) or a DENY list, which admits
+# every ID it does not name.
+def reg_acl_names_peers(_acl):
+    _action, _singles, _starts, _ends = _acl
+    return _action and not (_starts == (const.ID_MIN,) and _ends == (const.PEER_MAX,))
+
 def build_config(_config_file):
     config = configparser.ConfigParser()
 
@@ -189,6 +310,8 @@ def build_config(_config_file):
                 })
 
             elif config.getboolean(section, 'ENABLED'):
+                _reject_legacy_xlx(config, section)
+                _login = _parse_login(config, section)
                 if config.get(section, 'MODE') == 'OUTBOUND':
                     CONFIG['SYSTEMS'].update({section: {
                         'MODE': config.get(section, 'MODE'),
@@ -200,23 +323,25 @@ def build_config(_config_file):
                         'SERVER_IP': getaddrinfo(config.get(section, 'SERVER_IP'), 0)[0][4][0],
                         'SERVER_PORT': config.getint(section, 'SERVER_PORT'),
                         'PASSPHRASE': bytes(config.get(section, 'PASSPHRASE'), 'utf-8'),
-                        'CALLSIGN': bytes(config.get(section, 'CALLSIGN').ljust(8)[:8], 'utf-8'),
+                        # Padding per DMRGateway; see _pad_* above.
+                        'CALLSIGN': _pad_text(config.get(section, 'CALLSIGN'), 8),
                         'RADIO_ID': config.getint(section, 'RADIO_ID').to_bytes(4, 'big'),
-                        'RX_FREQ': bytes(config.get(section, 'RX_FREQ').ljust(9)[:9], 'utf-8'),
-                        'TX_FREQ': bytes(config.get(section, 'TX_FREQ').ljust(9)[:9], 'utf-8'),
-                        'TX_POWER': bytes(config.get(section, 'TX_POWER').rjust(2,'0'), 'utf-8'),
-                        'COLORCODE': bytes(config.get(section, 'COLORCODE').rjust(2,'0'), 'utf-8'),
-                        'LATITUDE': bytes(config.get(section, 'LATITUDE').ljust(8)[:8], 'utf-8'),
-                        'LONGITUDE': bytes(config.get(section, 'LONGITUDE').ljust(9)[:9], 'utf-8'),
-                        'HEIGHT': bytes(config.get(section, 'HEIGHT').rjust(3,'0'), 'utf-8'),
-                        'LOCATION': bytes(config.get(section, 'LOCATION').ljust(20)[:20], 'utf-8'),
-                        'DESCRIPTION': bytes(config.get(section, 'DESCRIPTION').ljust(19)[:19], 'utf-8'),
+                        'RX_FREQ': _pad_num(config.get(section, 'RX_FREQ'), 9),
+                        'TX_FREQ': _pad_num(config.get(section, 'TX_FREQ'), 9),
+                        'TX_POWER': _pad_num(config.get(section, 'TX_POWER'), 2),
+                        'COLORCODE': _pad_num(config.get(section, 'COLORCODE'), 2),
+                        'LATITUDE': _pad_decimal(config.get(section, 'LATITUDE'), 8),
+                        'LONGITUDE': _pad_decimal(config.get(section, 'LONGITUDE'), 9),
+                        'HEIGHT': _pad_num(config.get(section, 'HEIGHT'), 3),
+                        'LOCATION': _pad_text(config.get(section, 'LOCATION'), 20),
+                        'DESCRIPTION': _pad_text(config.get(section, 'DESCRIPTION'), 19),
                         'SLOTS': bytes(config.get(section, 'SLOTS'), 'utf-8'),
-                        'URL': bytes(config.get(section, 'URL').ljust(124)[:124], 'utf-8'),
-                        'SOFTWARE_ID': bytes(config.get(section, 'SOFTWARE_ID').ljust(40)[:40], 'utf-8'),
-                        'PACKAGE_ID': bytes(config.get(section, 'PACKAGE_ID').ljust(40)[:40], 'utf-8'),
+                        'URL': _pad_text(config.get(section, 'URL'), 124),
+                        'SOFTWARE_ID': _pad_text(config.get(section, 'SOFTWARE_ID'), 40),
+                        'PACKAGE_ID': _pad_text(config.get(section, 'PACKAGE_ID'), 40),
                         'GROUP_HANGTIME': config.getint(section, 'GROUP_HANGTIME'),
                         'OPTIONS': bytes(config.get(section, 'OPTIONS'), 'utf-8'),
+                        'XLX_MODULE': _parse_xlx_module(config, section),
                         'USE_ACL': config.getboolean(section, 'USE_ACL'),
                         'SUB_ACL': config.get(section, 'SUB_ACL'),
                         'TG1_ACL': config.get(section, 'TGID_TS1_ACL'),
@@ -241,7 +366,10 @@ def build_config(_config_file):
                         'MAX_REPEATERS': config.getint(section, 'MAX_REPEATERS'),
                         'IP': getaddrinfo(config.get(section, 'IP'), 0)[0][4][0],
                         'PORT': config.getint(section, 'PORT'),
-                        'PASSPHRASE': bytes(config.get(section, 'PASSPHRASE'), 'utf-8'),
+                        'LOGIN': _login,
+                        # Not used by a LOGIN: DMRC system, so it may be left out there.
+                        'PASSPHRASE': bytes(config.get(section, 'PASSPHRASE', fallback='') if _login == 'DMRC'
+                                            else config.get(section, 'PASSPHRASE'), 'utf-8'),
                         'GROUP_HANGTIME': config.getint(section, 'GROUP_HANGTIME'),
                         'LOSS_IN_BER': config.getboolean(section, 'LOSS_IN_BER', fallback=False),
                         'USE_ACL': config.getboolean(section, 'USE_ACL'),
@@ -259,11 +387,13 @@ def build_config(_config_file):
                         'NETWORK_ID': config.getint(section, 'NETWORK_ID').to_bytes(4, 'big'),
                         'IP': getaddrinfo(config.get(section, 'IP'), 0)[0][4][0],
                         'PORT': config.getint(section, 'PORT'),
-                        'PASSPHRASE': bytes(config.get(section, 'PASSPHRASE').ljust(20,'\x00')[:20], 'utf-8'),
+                        'PASSPHRASE': _parse_obp_passphrase(config, section),
                         'TARGET_SOCK': ( getaddrinfo(config.get(section, 'TARGET_IP'), 0)[0][4][0], config.getint(section, 'TARGET_PORT') ),
                         'TARGET_IP': getaddrinfo(config.get(section, 'TARGET_IP'), 0)[0][4][0],
                         'TARGET_PORT': config.getint(section, 'TARGET_PORT'),
-                        'BOTH_SLOTS': config.getboolean(section, 'BOTH_SLOTS'),
+                        # BC-TRBO: kept (upstream removed it). HBlink-to-HBlink links only: a
+                        # private call keeps its slot across the trunk. Group traffic is TS1.
+                        'BOTH_SLOTS': config.getboolean(section, 'BOTH_SLOTS', fallback=False),
                         'PRESERVE_SOURCE_PEER': config.getboolean(section, 'PRESERVE_SOURCE_PEER', fallback=False),
                         'RSSI_TRAILER': config.getboolean(section, 'RSSI_TRAILER', fallback=False),
                         'USE_ACL': config.getboolean(section, 'USE_ACL'),
@@ -275,9 +405,11 @@ def build_config(_config_file):
     
     except configparser.Error as err:
         sys.exit('Error processing configuration file -- {}'.format(err))
-        
+
+    _validate_xlx_systems(CONFIG['SYSTEMS'])
+
     process_acls(CONFIG)
-    
+
     return CONFIG
 
 # Used to run this file direclty and print the config,

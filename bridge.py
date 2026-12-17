@@ -39,7 +39,7 @@ import importlib.util
 import asyncio
 
 # Things we import from the main hblink module
-from hblink import HBSYSTEM, OPENBRIDGE, systems, hblink_handler, ReportServer, config_reports, REPORT_OPCODES, mk_aliases, run_periodic
+from hblink import HBSYSTEM, OPENBRIDGE, systems, hblink_handler, ReportServer, config_reports, mk_aliases, run_periodic
 from dmr_utils3.utils import bytes_3, int_id, get_alias
 from dmr_utils3 import decode, bptc, const
 import config
@@ -139,7 +139,7 @@ def make_bridges(_rules):
 
 
 # OBP systems are configured in a separate per-OBP table (OBP_BRIDGES in rules.py),
-# NOT as inline bridge members: {obp_system: {bridge_name: tgid_or_(tgid, ts)}}.
+# NOT as inline bridge members: {obp_system: {bridge_name: tgid}}.
 # Each row means "on THIS OpenBridge, this TGID *is* this bridge" -- the route in
 # both directions and, because an unmapped TGID is never a routing key, the
 # fail-closed filter too. We expand each row into an ordinary synthetic bridge
@@ -147,6 +147,14 @@ def make_bridges(_rules):
 # Triggers (TO_TYPE/TIMEOUT/ON/OFF) are meaningless for a trunk -- there is no RF
 # user to key them up -- so they are hard-wired inert and a TGID-heavy trunk costs
 # no rule-timer work. Runs before make_bridges() (operates on raw int TGIDs).
+#
+# TS is not configurable here: it is injected as 1, because OpenBridge group traffic
+# is TS1 on the wire by protocol (see OPENBRIDGE.bridge_group). The slot bit is a
+# convention on a stream-multiplexed trunk, so it is the *receiver* that decides
+# which local timeslot a talkgroup lands on, from the TGID -- here that is the TS on
+# the bridge's HBP member, which bridge_group() flips the bit to match. A TS on an
+# OBP row could therefore only ever disagree with the wire and make the row
+# unmatchable, silently taking a talkgroup off the air, so it is rejected outright.
 #
 # Validation at load (design spec §3.3/§3.5):
 #   * intra-OBP 1:1 -- a TGID mapped to >1 bridge on one OBP (ingress fork) is a hard
@@ -175,7 +183,13 @@ def expand_obp_bridges(_bridges, _obp_bridges):
             sys.exit('ERROR: OBP_BRIDGES entry "{}" is not an enabled OPENBRIDGE system in the main configuration'.format(_obp))
         _tgid_to_bridge = {}   # intra-OBP 1:1 ingress-fork check
         for _bridge, _val in _table.items():
-            _tgid, _ts = _val if isinstance(_val, (tuple, list)) else (_val, 1)
+            if isinstance(_val, (tuple, list)):
+                sys.exit('ERROR: OBP "{}" bridge "{}" specifies a timeslot. OpenBridge '
+                         'group traffic is TS1 on the wire by protocol -- write the TGID '
+                         'alone. To land this talkgroup on local TS2, set TS on the '
+                         'bridge\'s REPEATER/SERVER member in BRIDGES, not on the OBP row.'
+                         .format(_obp, _bridge))
+            _tgid = _val
 
             if _tgid in _tgid_to_bridge and _tgid_to_bridge[_tgid] != _bridge:
                 sys.exit('ERROR: OBP "{}" TGID {} maps to more than one bridge ("{}" and "{}") -- '
@@ -184,7 +198,7 @@ def expand_obp_bridges(_bridges, _obp_bridges):
             _tgid_to_bridge[_tgid] = _bridge
 
             _bridges.setdefault(_bridge, []).append({
-                'SYSTEM': _obp, 'TS': _ts, 'TGID': _tgid, 'ACTIVE': True,
+                'SYSTEM': _obp, 'TS': 1, 'TGID': _tgid, 'ACTIVE': True,
                 'TIMEOUT': 2, 'TO_TYPE': 'NONE', 'ON': [], 'OFF': [], 'RESET': [],
             })
             _bridge_obp_tgid.setdefault(_bridge, {})[_obp] = _tgid
@@ -196,6 +210,75 @@ def expand_obp_bridges(_bridges, _obp_bridges):
                            'legal but unusual; confirm intentional', _bridge, _detail)
 
     return _bridges
+
+
+# XLX reflector connections are configured in their own table (XLX_BRIDGES in
+# rules.py), mapping each XLX system to exactly one conference bridge:
+#
+#   XLX_BRIDGES = { 'XLX950-D': 'WORLDWIDE' }
+#
+# There is deliberately no TS or TGID column. Every XLX module presents as TS2/TG9
+# on the wire, so those are protocol constants injected here, never read from the
+# rules file. This is not merely a default: a wrong value would produce traffic
+# that leaves HBlink looking healthy and is silently discarded by xlxd, which never
+# acknowledges anything and puts no module identity on the wire -- there would be no
+# symptom to debug. The flat {system: bridge} shape makes a wrong value inexpressible.
+#
+# No timers, triggers, or ON/OFF/RESET lists: there is no end user on an XLX
+# connection to send them.
+#
+# A bridge name that matches nothing creates a new bridge, which is how two modules
+# bridge to each other with no BRIDGES entry. The same thing happens on a mistyped
+# name, so an XLX system left alone on its bridge is an error: it has nowhere to
+# send traffic.
+def expand_xlx_bridges(_bridges, _xlx_bridges):
+    def _is_xlx(_sys):
+        return _sys in CONFIG['SYSTEMS'] and CONFIG['SYSTEMS'][_sys].get('XLX_MODULE')
+
+    # Reject inline XLX membership -- keeping them in one table is the whole point.
+    for _bridge, _members in _bridges.items():
+        for _m in _members:
+            if _is_xlx(_m['SYSTEM']):
+                sys.exit('ERROR: XLX system "{}" is an inline member of bridge "{}". '
+                         'XLX systems belong in the XLX_BRIDGES table in rules.py, not in BRIDGES.'
+                         .format(_m['SYSTEM'], _bridge))
+
+    for _xlx, _bridge in _xlx_bridges.items():
+        if not _is_xlx(_xlx):
+            sys.exit('ERROR: XLX_BRIDGES entry "{}" is not an enabled system with XLX_MODULE set '
+                     'in the main configuration'.format(_xlx))
+        if not isinstance(_bridge, str):
+            sys.exit('ERROR: XLX_BRIDGES entry "{}" must map to a single bridge name. XLX systems '
+                     'carry one module on one bridge; TS and TGID are not configurable.'.format(_xlx))
+
+        _bridges.setdefault(_bridge, []).append({
+            'SYSTEM': _xlx, 'TS': XLX_TS, 'TGID': XLX_TGID, 'ACTIVE': True,
+            'TIMEOUT': 2, 'TO_TYPE': 'NONE', 'ON': [], 'OFF': [], 'RESET': [],
+        })
+        logger.info('(ROUTER) XLX system %s (module %s) bridged to "%s" on TS%s/TG%s',
+                    _xlx, CONFIG['SYSTEMS'][_xlx]['XLX_MODULE'], _bridge, XLX_TS, XLX_TGID)
+
+    for _xlx, _bridge in _xlx_bridges.items():
+        if len(_bridges[_bridge]) < 2:
+            sys.exit('ERROR: XLX_BRIDGES entry "{}" names bridge "{}", which has no other members. '
+                     'Check that the name matches a bridge in rules.py exactly.'.format(_xlx, _bridge))
+
+    return _bridges
+
+
+# An XLX connection must never receive a private call. The module binding is
+# changed by a private call to 4001-4026, so a unit call forwarded to an XLX system
+# could silently move the reflector into a different room for every user on it.
+#
+# Scrubbing UNIT is sufficient on its own: UNIT is the only source of unit-call
+# targets (the unknown-destination flood path uses list(UNIT)), and reflector IDs
+# are never in UNIT_MAP because that is populated only when a subscriber transmits.
+def validate_xlx_unit(_unit):
+    for _sys in _unit:
+        if _sys in CONFIG['SYSTEMS'] and CONFIG['SYSTEMS'][_sys].get('XLX_MODULE'):
+            sys.exit('ERROR: XLX system "{}" cannot be a member of UNIT. A private call forwarded '
+                     'to an XLX reflector would change its module for every connected user.'
+                     .format(_sys))
 
 
 # Build the routing indexes from the processed BRIDGES structure. Call once after
@@ -758,7 +841,8 @@ class routerOBP(OPENBRIDGE):
 
         # Record the time of this packet so we can later identify a stale stream
         _target_status[_stream_id]['LAST'] = _pkt_time
-        # Clear the TS bit -- all OpenBridge streams are effectively on TS1
+        # Force the TS bit to 0 -- OpenBridge group traffic is TS1 on the wire by
+        # protocol. The far end derives its own local timeslot from the TGID.
         _tmp_bits = _bits & ~(1 << 7)
         _tmp_data = b''.join([_data[:8], _target['TGID'], _data[11:15], _tmp_bits.to_bytes(1, 'big'), _data[16:20]])
         _dmrpkt = embed_lc(_dmrpkt, _frame_type, _dtype_vseq, _target_status[_stream_id]['H_LC'], _target_status[_stream_id]['T_LC'], _target_status[_stream_id]['EMB_LC'])
@@ -842,8 +926,9 @@ class routerOBP(OPENBRIDGE):
 
 
     # Forward a bridged unit (private) call INTO this OpenBridge (this system is
-    # the target). Unit calls are not TGID/LC rewritten; the slot bit is cleared
-    # unless BOTH_SLOTS is set, and there is no BER/RSSI trailer.
+    # the target). Unit calls are not TGID/LC rewritten; the slot bit is forced to
+    # TS1 (OpenBridge carries all traffic on TS1, group and unit alike), and there
+    # is no BER/RSSI trailer.
     def bridge_unit(self, _src, _peer_id, _rf_src, _dst_id, _stream_id, _slot,
                     _frame_type, _dtype_vseq, _data, _pkt_time):
         _bits = _data[15]
@@ -860,15 +945,14 @@ class routerOBP(OPENBRIDGE):
             }
             logger.info('(%s) Unit call bridged to OBP System: %s TS: %s, UNIT: %s', _src._system, self._system, _slot if self._config['BOTH_SLOTS'] else 1, int_id(_dst_id))
             if CONFIG['REPORTS']['REPORT']:
-                self._report.send_bridge_event('UNIT VOICE,START,TX,{},{},{},{},{},{}'.format(self._system, int_id(_stream_id), int_id(_peer_id), int_id(_rf_src), _slot, int_id(_dst_id)).encode(encoding='utf-8', errors='ignore'))
+                self._report.send_bridge_event('UNIT VOICE,START,TX,{},{},{},{},{},{}'.format(self._system, int_id(_stream_id), int_id(_peer_id), int_id(_rf_src), _slot if self._config['BOTH_SLOTS'] else 1, int_id(_dst_id)).encode(encoding='utf-8', errors='ignore'))
 
         # Record the time of this packet so we can later identify a stale stream
         _target_status[_stream_id]['LAST'] = _pkt_time
-        # Clear the TS bit and follow proper OBP definition, unless BOTH_SLOTS is set
-        if self._config['BOTH_SLOTS']:
-            _tmp_bits = _bits
-        else:
-            _tmp_bits = _bits & ~(1 << 7)
+        # Force the TS bit to 0 -- OpenBridge carries all traffic on TS1 by protocol --
+        # unless BOTH_SLOTS (BC-TRBO, HBlink-to-HBlink only): the private call keeps
+        # its slot so the far end delivers it on the slot the caller used.
+        _tmp_bits = _bits if self._config['BOTH_SLOTS'] else _bits & ~(1 << 7)
         _out = b''.join([_data[:15], _tmp_bits.to_bytes(1, 'big'), _data[16:20], _dmrpkt])
         if (_frame_type == HBPF_DATA_SYNC) and (_dtype_vseq == HBPF_SLT_VTERM):
             _target_status[_stream_id]['ACTIVE'] = False
@@ -1044,7 +1128,8 @@ class routerHBP(HBSYSTEM):
             UNIT_MAP[_rf_src] = (self.name, pkt_time)
 
         # Is this a new call stream?
-        if (_stream_id != self.STATUS[_slot]['RX_STREAM_ID']):
+        _new_stream = _stream_id != self.STATUS[_slot]['RX_STREAM_ID']
+        if _new_stream:
             if (not self.STATUS[_slot]['RX_TERMINATED']) and (pkt_time < (self.STATUS[_slot]['RX_TIME'] + STREAM_TO)) and (_rf_src != self.STATUS[_slot]['RX_RFS']):
                 if self.STATUS[_slot]['RX_COLLISION_SID'] != _stream_id:
                     self.STATUS[_slot]['RX_COLLISION_SID'] = _stream_id
@@ -1278,7 +1363,8 @@ class routerHBP(HBSYSTEM):
         
         
         # Is this a new call stream?
-        if (_stream_id != self.STATUS[_slot]['RX_STREAM_ID']):
+        _new_stream = _stream_id != self.STATUS[_slot]['RX_STREAM_ID']
+        if _new_stream:
             
             # Collision in progress, bail out!
             if (not self.STATUS[_slot]['RX_TERMINATED']) and (pkt_time < (self.STATUS[_slot]['RX_TIME'] + STREAM_TO)) and (_rf_src != self.STATUS[_slot]['RX_RFS']):
@@ -1530,13 +1616,16 @@ if __name__ == '__main__':
     # Expand the per-OBP TGID<->bridge table (rules.OBP_BRIDGES, optional) into
     # synthetic bridge members, then build the routing rules file.
     _obp_bridges = getattr(rules_module, 'OBP_BRIDGES', {})
-    BRIDGES = make_bridges(expand_obp_bridges(rules_module.BRIDGES, _obp_bridges))
+    _xlx_bridges = getattr(rules_module, 'XLX_BRIDGES', {})
+    _expanded = expand_obp_bridges(rules_module.BRIDGES, _obp_bridges)
+    BRIDGES = make_bridges(expand_xlx_bridges(_expanded, _xlx_bridges))
 
     # Build the per-frame routing lookup indexes from the rules
     BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM = index_bridges(BRIDGES)
 
     # Get rule parameter for private calls
     UNIT = rules_module.UNIT
+    validate_xlx_unit(UNIT)
 
     # Scheduled talkgroups (optional; schedules.py)
     SCHEDULES = load_schedules(rules_module)

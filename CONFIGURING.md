@@ -129,13 +129,53 @@ You are the Server; Clients (repeaters, hotspots, or another HBlink acting as a 
 | `MAX_REPEATERS` | Cap on simultaneously logged-in Clients. |
 | `IP` | Local bind address (`0.0.0.0` = all interfaces). |
 | `PORT` | Local UDP port Clients connect to. |
-| `PASSPHRASE` | Shared login secret Clients must present. |
+| `LOGIN` | Optional. `HBP` (the default) is the normal homebrew login with `PASSPHRASE`. `DMRC` takes MMDVMHost's unauthenticated DMRGateway link instead and is **strongly discouraged**; see [below](#login-dmrc-mmdvmhost-gateway-mode-logins-discouraged). |
+| `PASSPHRASE` | Shared login secret Clients must present. Not used, and may be left out, on a `LOGIN: DMRC` system. |
 | `GROUP_HANGTIME` | Seconds a slot stays reserved to the current talkgroup after a transmission, so quick replies aren't lost to contention. |
 | `LOSS_IN_BER` | `True` reads the DMRD BER byte from this system's Clients as a **loss code** — 0 = not measured, else 1 + 10 × percent (0.1 % steps, 255 = 25.4 % or more) — and reports it per call (live and at END). Set it only for Clients that use that convention, such as ipsc2hbp (which measures loss from the repeater's IPSC sequence numbers). MMDVM hotspots send a real bit error rate there. Default `False`. |
 | `USE_ACL` | Enable this system's own ACLs. |
 | `REG_ACL` | Which radio IDs may register to this Server. |
 | `SUB_ACL` | Subscriber ACL for this system. |
 | `TGID_TS1_ACL` / `TGID_TS2_ACL` | Per-timeslot talkgroup ACLs for this system. |
+
+#### `LOGIN: DMRC`: MMDVMHost Gateway-mode logins (discouraged)
+
+> 🛑 **Don't use this unless you have no other choice.** A `LOGIN: DMRC` system has
+> **no authentication**. Anyone who can send a UDP packet with a forged source address can
+> register any radio ID your `REG_ACL` allows and inject traffic into your bridges, without
+> ever receiving a reply. Radio IDs are public.
+>
+> **`LOGIN: DMRC` is transitional and will be removed in a future release**, once MMDVMHost
+> builds older than 20260713 (the last that send `DMRC`) have fallen out of use.
+
+MMDVMHost has two ways to send DMR to a network:
+
+- **`Type=Direct`**: it logs in to a Server with the normal homebrew login. That means `RPTL`, a challenge answered with a hash of the passphrase, its configuration, then `RPTPING` keepalives. This is `LOGIN: HBP`.
+- **`Type=Gateway`** (MMDVMHost's default): it talks to a DMRGateway on the same machine. There is no login and no password. It sends traffic straight away, and every 10 s a `DMRC` packet with its ID and configuration. DMRGateway then logs in to the real Servers itself, with their passphrases. This link was designed for `127.0.0.1`, not for the internet.
+
+`LOGIN: DMRC` lets a Server stand in for that DMRGateway, so a `Type=Gateway` MMDVMHost can point straight at it. Besides having no authentication, it has these problems:
+
+- **MMDVMHost ignores everything the Server sends it except traffic.** It never sees a refusal, never notices the Server is gone, and keeps sending every 10 s.
+- **Some of what it sends can't be used.** Its talker-alias and position packets carry no repeater ID, so they are dropped.
+- **It is a dead end.** MMDVMHost has sent `DMRC` only from late 2020 to mid-2026. From 2026-07 it sends a bare `DMRP` with no repeater ID in its place, which can't log in here at all.
+
+**Do this instead.** Either one gives you a normal, password-protected `LOGIN: HBP` login:
+
+- **Run DMRGateway** next to MMDVMHost (Pi-Star includes it). This works with every MMDVMHost version.
+- **Set MMDVMHost to `Type=Direct`** with the Server's passphrase. This works with MMDVMHost builds from 2020-12 to early 2026, which still have direct mode.
+
+**If you must use it:**
+
+- **Give it a system of its own.** Use its own section and `PORT`, with only the repeaters that need it. A system is either `HBP` or `DMRC`, never both:
+  - A `LOGIN: HBP` system refuses every `DMRC` packet.
+  - A `LOGIN: DMRC` system refuses every homebrew login.
+
+  So a forged `DMRC` can never touch a repeater that logged in with a passphrase.
+- **List your repeaters in `REG_ACL`** as `PERMIT:<id>,<id>`. If neither this system's `REG_ACL` nor the `[GLOBAL]` one is a `PERMIT` list of IDs, HBlink logs a loud warning at every startup. `PERMIT:ALL` and any `DENY` list count as open.
+- **Keep `PING_TIME` × `MAX_MISSED` well above 10 s.** The `DMRC` re-send is the only keepalive. The defaults (5 × 3 = 15 s) leave 5 s of margin. 10 s or less drops every repeater between its keepalives.
+- **Expect a repeater that changes IP address to drop out briefly.** Packets from its new address are ignored until its old registration times out (`PING_TIME` × `MAX_MISSED`), and then it logs in again from the new address. A new port on the same address is followed at once.
+
+> ⚠️ **Upgrading from an older HBlink:** every `SERVER` system used to accept `DMRC` logins. Now only a `LOGIN: DMRC` system does. A Gateway-mode MMDVMHost that connected before is refused with a log warning that names the fix.
 
 ### `MODE: OUTBOUND` (be a Client)
 
@@ -160,20 +200,49 @@ HBlink masquerades as a repeater/hotspot and dials out to another Server. Most f
 | `LATITUDE` / `LONGITUDE` / `HEIGHT` / `LOCATION` / `DESCRIPTION` / `URL` | Reported location/metadata. |
 | `SLOTS` | Slot capability reported to the Server. |
 | `SOFTWARE_ID` / `PACKAGE_ID` | Reported software/package identifiers. |
-| `OPTIONS` | Free-form options string some Servers parse for per-connection settings. Leave empty if unused. |
+| `OPTIONS` | Free-form options string some Servers parse for per-connection settings. Leave empty if unused. xlxd acknowledges it and discards it, so it cannot select an XLX module; see `XLX_MODULE`. |
+| `XLX_MODULE` | Optional. Marks this system as an XLX reflector connection and names its module; see below. |
 | `GROUP_HANGTIME` | As above. |
 | `USE_ACL` / `SUB_ACL` / `TGID_TS1_ACL` / `TGID_TS2_ACL` | This system's ACLs. (No `REG_ACL` — a Client doesn't accept registrations.) |
+
+#### Connecting to an XLX reflector
+
+An XLX reflector speaks the same protocol as any other Server, so it is a `MODE: OUTBOUND` system with `XLX_MODULE` added. A full stanza is in `hblink-SAMPLE.cfg`.
+
+| Field | Value for XLX |
+|---|---|
+| `XLX_MODULE` | The module letter, `A`-`Z`. A stock xlxd has only `A`-`J` and silently ignores any other letter. |
+| `LOOSE` | `True`; `False` is a startup error. xlxd's login replies don't carry the radio ID that strict validation checks for. |
+| `SERVER_PORT` | `62030`. |
+| `PASSPHRASE` | Usually `passw0rd`. |
+| `RADIO_ID` | A registered DMR ID that xlxd can look up, no larger than 16777215. A 9-digit ID with an ESSID is a startup error. |
+| `OPTIONS` | Leave empty. |
+
+The system must also be mapped to a bridge in [`XLX_BRIDGES`](#xlx_bridges) to carry traffic.
+
+HBlink selects the module with a private call to 4000 + the module number (A = 4001, D = 4004), sent right after login and again after every reconnect. It first sends a call to 4000 to unlink, because xlxd ignores a link while the connection already holds a module.
+
+xlxd never acknowledges the link, and no frame says which module a connection is in. To confirm it worked, look for these lines:
+
+- HBlink's log, at `INFO`: `XLX module link sent: unlink then module D (TG 4004)`. This shows only that the link was sent.
+- xlxd's output: `DMRmmdvm client <callsign> linking on module D`, or the module letter on the reflector's dashboard.
+
+> ⚠️ **Upgrading from an older HBlink:** `MODE: XLXPEER` and `XLXMODULE: 4004` are no longer read, and either one is a startup error. Use `MODE: OUTBOUND` and `XLX_MODULE: D`.
 
 ### `MODE: OPENBRIDGE` (server-to-server link)
 
 OpenBridge is a Server-to-Server (both ends equal), always-TS1 link authenticated by a shared HMAC key and the source socket — no login/registration handshake.
+
+**All** OpenBridge group traffic is on TS1; a group frame arriving on TS2 is rejected. Private calls are TS1 too, unless `BOTH_SLOTS` is set on both ends (below). See *Timeslots on a trunk* under [`OBP_BRIDGES`](#obp_bridges) for where local timeslot assignment lives.
+
+> **`BOTH_SLOTS` (BC-TRBO fork).** Upstream HBlink3 removed this setting; this fork keeps it for **private (unit) calls only**, on HBlink-to-HBlink links: the call keeps its slot across the trunk, so a TS2 caller is delivered on TS2 at the far end. Group traffic ignores it. Default `False`.
 
 | Field | Meaning |
 |---|---|
 | `ENABLED` | `False` ⇒ skipped. |
 | `IP` / `PORT` | Our own local bind address/port. |
 | `TARGET_IP` / `TARGET_PORT` | The far OpenBridge server's address/port. |
-| `PASSPHRASE` | Shared HMAC-SHA1 key. **Must match exactly on both ends** — this plus the source socket *is* the authentication. |
+| `PASSPHRASE` | Shared HMAC-SHA1 key, up to 80 characters, used whole. **Must match exactly on both ends** — this plus the source socket *is* the authentication. |
 | `NETWORK_ID` | A DMR-ID-shaped number identifying this server. By convention it is stamped into every outgoing frame's "Repeater ID" field. |
 | `PRESERVE_SOURCE_PEER` | `True` forwards the **originating** peer ID in that Repeater-ID field instead of overwriting it with `NETWORK_ID`. The field is unvalidated (auth is the HMAC + source socket) and used only for logging/reporting, so this simply preserves a call's true source across the link. Default `False` (spec-conventional). Most useful when **both** ends enable it. |
 | `RSSI_TRAILER` | `True` appends the Homebrew BER/RSSI bytes to every outgoing DMRD — a 55-byte body with the HMAC computed over all 55 — so a peer can see the source repeater's RSSI. It also accepts that 55-byte form inbound and reports the RSSI, and the loss code in the BER byte (see `LOSS_IN_BER`): the running figure on bursts and the upstream's own figure on the terminator (cc2obp with `rssi_trailer` sends the CC-CC leg's loss, then the c-Bridge's end-of-call RSSI and loss, this way). **Non-standard: set it only for a peer that expects it** (e.g. cc2obp). Standard 53-byte frames are still accepted. Default `False`. |
@@ -194,8 +263,8 @@ A dict. Each **key** is an arbitrary bridge name (`'WORLDWIDE'`, `'STATEWIDE'`, 
 | Key | Meaning |
 |---|---|
 | `SYSTEM` | The system's section name from `hblink.cfg`. **Must match exactly.** |
-| `TS` | Timeslot (`1` or `2`) this rule matches. (XLX links should always use TS 2.) |
-| `TGID` | Talkgroup ID this rule matches. (XLX links should always use TG 9.) |
+| `TS` | Timeslot (`1` or `2`) this rule matches. |
+| `TGID` | Talkgroup ID this rule matches. |
 | `ACTIVE` | `True`/`False` — is this system currently passing traffic on this bridge? (Triggers below can flip it at runtime.) |
 | `TO_TYPE` | Timeout behavior: `'ON'` = auto-turn-**off** after `TIMEOUT`; `'OFF'` = auto-turn-**on** after `TIMEOUT`; anything else (use `'NONE'`) = no timer. |
 | `TIMEOUT` | Timer length in **minutes**. (Minutes only — timers cost performance.) |
@@ -229,7 +298,7 @@ OBP_BRIDGES = {
     'VESTA_OBP': {              # an OPENBRIDGE system from hblink.cfg
         'WORLDWIDE': 1,
         'STATEWIDE': 3129,
-        'ENGLISH':   (13, 2),  # optional (TGID, TS) form; TS defaults to 1 otherwise
+        'ENGLISH':   13,
     },
 }
 ```
@@ -238,13 +307,43 @@ Read one row as **"on this OpenBridge, this TGID *is* this bridge."** That singl
 
 | Rule | Behavior |
 |---|---|
-| TS | Defaults to `1` (OpenBridge's "no timeslot" placeholder). Override with the `(TGID, TS)` tuple form. |
+| TS | **Not configurable** — injected as `1`. A `(TGID, TS)` row is a **startup ERROR**. See *Timeslots on a trunk* below. |
 | Triggers | None — `TO_TYPE`/`TIMEOUT`/`ON`/`OFF` don't apply to a trunk and are omitted. |
 | OBP system left as an inline `BRIDGES` member | **Startup ERROR** (move it into `OBP_BRIDGES`). |
 | Same OBP maps one TGID → two bridges (**ingress fork**) | **Startup ERROR** — it would duplicate the stream. |
 | A bridge carrying **different** TGIDs on two OBPs (**renumber in transit**) | Allowed, logs a **WARNING** — usually a typo, occasionally intentional at a network boundary. |
 
 `OBP_BRIDGES` is optional — omit it (or leave it `{}`) if you run no OpenBridges.
+
+#### Timeslots on a trunk
+
+There is no timeslot column here, and that is deliberate. OpenBridge group traffic
+is **TS1 on the wire by protocol** (as is all other OpenBridge traffic): a trunk
+multiplexes concurrent calls by stream id rather than by slot, so the slot bit
+carries no information and every known implementation forces it to 1 on transmit. HBlink4, for one, forces TS1 outbound and
+ignores the received slot bit entirely on the way in.
+
+Which local timeslot a talkgroup lands on is therefore decided by the **receiver**,
+from the TGID — and in HBlink3 that decision is already expressed as the `TS` on the
+bridge's `REPEATER`/`SERVER` member in `BRIDGES`. `bridge.py` flips the slot bit to
+match on egress, so a talkgroup arriving over a trunk on wire TS1 can land on local
+TS2 with no trunk-side setting at all:
+
+```python
+BRIDGES = {
+    'STATEWIDE': [
+        {'SYSTEM': 'REPEATERS', 'TS': 2, 'TGID': 3129, 'ACTIVE': True, ...},   # <- lands on TS2
+    ],
+}
+OBP_BRIDGES = {
+    'VESTA_OBP': {'STATEWIDE': 3129},                                          # <- TGID only
+}
+```
+
+(This is the same thing HBlink4 does with its per-OBP `talkgroup_slots` map, written
+in HBlink3's vocabulary.) A `TS` on an OBP row could only ever disagree with the wire
+and make the row unmatchable — silently taking a talkgroup off the air with no
+diagnostic — which is why it is rejected at startup rather than ignored.
 
 ### Migrating from the old inline form
 
@@ -255,6 +354,20 @@ python tools/migrate_obp_rules.py --config hblink.cfg --rules rules.py --out rul
 ```
 
 It reads `hblink.cfg` to learn which systems are `OPENBRIDGE`, lifts each inline OBP member into `OBP_BRIDGES`, prints a summary of what moved, flags any ingress-fork **ERROR** or renumber **WARNING**, and writes a new file (it never overwrites your `rules.py`). Review the output — comments from the original are not carried over — then replace `rules.py` with it.
+
+## `XLX_BRIDGES`
+
+**XLX systems are configured here, not as inline `BRIDGES` members.** Listing one in `BRIDGES` is a startup error. Each entry maps an XLX system from `hblink.cfg` to one bridge by name. The name must match the bridge exactly. A name that matches nothing creates a new bridge, so an XLX system left with no other members on its bridge is a startup error. Two XLX systems may share a bridge that isn't in `BRIDGES`, which links their modules:
+
+```python
+XLX_BRIDGES = {
+    'XLX-950-D': 'WORLDWIDE',
+}
+```
+
+There is no `TS` or `TGID` column, because every XLX module is TS2/TG9 on the wire. The module itself is `XLX_MODULE` in `hblink.cfg`. Each connection carries one module on one bridge; to bridge two modules, define two systems. Omit `XLX_BRIDGES` or leave it `{}` if you run no reflectors.
+
+An XLX system cannot be listed in `UNIT`. xlxd treats a private call to 4000-4026 as a link command, so a forwarded private call could unlink the connection.
 
 ## `UNIT`
 

@@ -45,11 +45,13 @@ from bisect import bisect_right
 import log
 import config
 from const import *
+from bitarray import bitarray
+from dmr_utils3 import bptc, golay
+from dmr_utils3.const import BS_DATA_SYNC, LC_OPT_U
 from dmr_utils3.utils import int_id, bytes_4, try_download, mk_id_dict
 
 # Imports for the reporting server
 import json
-from reporting_const import *
 
 # The module needs logging logging, but handlers, etc. are controlled by the parent
 import logging
@@ -78,6 +80,27 @@ REPORT_RESYNC_SECONDS = 60
 # _ping_loss_pct. PING_WARMUP is how many initial gaps are observed to calibrate a
 # repeater's ping cadence (median) before any loss is counted.
 PING_WARMUP = 4
+
+# A refused packet that its sender will keep sending (a DMRC every 10 s, an HBP login
+# on a DMRC system) is logged once per source IP and reason every REFUSE_LOG_INTERVAL
+# seconds, not every time. The record is cleared when it reaches REFUSE_LOG_MAX
+# entries, so a flood from spoofed addresses cannot grow it without bound.
+REFUSE_LOG_INTERVAL = 600
+REFUSE_LOG_MAX = 1024
+
+# MMDVMHost's DMRC packet: "DMRC", repeater ID, then callsign (8), RX and TX
+# frequency (9 each), power (2), color code (2), slots (1), version (40) and
+# software (40). MMDVMHost's CDMRGatewayNetwork::writeConfig, 2020-12 to 2026-07.
+DMRC_LEN = 119
+
+# Golay(20,8) slot type for a colour code and data type, as the 20 bits that sit
+# either side of the sync in a DMR burst. dmr_utils3.const.SLOT_TYPE has these
+# precomputed but only for colour code 1, and an XLX system uses whatever colour
+# code its config declares.
+def xlx_slot_type(_cc, _dtype):
+    _st = bitarray(endian='big')
+    _st.frombytes(golay.encode_2087(bytes([(_cc << 4) | _dtype])).to_bytes(3, 'big'))
+    return _st[4:24]
 
 # Generic periodic-task runner replacing twisted's task.LoopingCall. Runs _func
 # every _interval seconds. Unlike a bare LoopingCall, a raised exception is logged
@@ -156,6 +179,11 @@ class OPENBRIDGE(asyncio.DatagramProtocol):
             # Default False keeps the spec-conventional behavior.
             if not self._config['PRESERVE_SOURCE_PEER']:
                 _packet = b''.join([_packet[:11], self._config['NETWORK_ID'], _packet[15:]])
+            # OpenBridge DMRD has no BER/RSSI trailer: drop bytes 53-54 before the
+            # HMAC goes on. The mirror of the padding in datagram_received. A
+            # RSSI_TRAILER link (non-standard, e.g. cc2obp) keeps them: the HMAC is
+            # then over the 55-byte body, as its peer expects.
+            _packet = _packet[:55] if self._config['RSSI_TRAILER'] else _packet[:53]
             _packet = b''.join([_packet, (hmac_new(self._config['PASSPHRASE'],_packet,sha1).digest())])
             self.transport.sendto(_packet, (self._config['TARGET_IP'], self._config['TARGET_PORT']))
         else:
@@ -174,6 +202,13 @@ class OPENBRIDGE(asyncio.DatagramProtocol):
             _ckhs = hmac_new(self._config['PASSPHRASE'],_data,sha1).digest()
 
             if compare_digest(_hash, _ckhs) and _sockaddr == self._config['TARGET_SOCK']:
+                # OpenBridge DMRD has no BER/RSSI trailer. Add it as 0x00/0x00 ("no
+                # reading") so the frame is the 55-byte HBP form from here on and can
+                # be forwarded to an HBP system unchanged; current DMRGateway drops
+                # a 53-byte DMRD. send_system strips it again on the way out.
+                # A RSSI_TRAILER peer's 55-byte body already carries it.
+                if len(_data) == 53:
+                    _data = b''.join([_data, b'\x00\x00'])
                 _peer_id = _data[11:15]
                 _seq = _data[4]
                 _rf_src = _data[5:8]
@@ -190,42 +225,50 @@ class OPENBRIDGE(asyncio.DatagramProtocol):
                 _dtype_vseq = (_bits & 0xF) # data, 1=voice header, 2=voice terminator; voice, 0=burst A ... 5=burst F
                 _stream_id = _data[16:20]
 
-                # Sanity check for OpenBridge -- all calls must be on Slot 1 for Brandmeister or DMR+. Other HBlinks can process timeslot on OPB if the flag is set
-                if _slot != 1 and not self._config['BOTH_SLOTS'] and not _call_type == 'unit':
+                # Sanity check for OpenBridge -- ALL traffic is carried on Slot 1, group
+                # and unit alike, on every known implementation (BrandMeister, DMR+,
+                # DMR Gateway, HBlink4). The slot bit is a wire convention on a trunk
+                # that multiplexes streams by stream-id, so it carries no meaning;
+                # which local timeslot a call lands on is decided by the receiver --
+                # in HBlink3 that is the TS on the bridge's HBP member in rules.py.
+                # BC-TRBO: BOTH_SLOTS (HBlink-to-HBlink links only) keeps a private
+                # call's slot across the trunk, so a TS2 caller is delivered on TS2 at
+                # the far end; group traffic is TS1 regardless.
+                if _slot != 1 and not (_call_type == 'unit' and self._config['BOTH_SLOTS']):
                     logger.error('(%s) OpenBridge packet discarded because it was not received on slot 1. SID: %s, TGID %s', self._system, int_id(_rf_src), int_id(_dst_id))
                     return
 
-                # ACL Processing
+                # ACL Processing. The peer ID on an OpenBridge frame is the far-side
+                # network's, not the repeater the user keyed up -- unless that network
+                # sends with PRESERVE_SOURCE_PEER -- so the subscriber ID is the field
+                # that identifies the offender here. Log both and let the operator judge.
+                def _drop(_acl):
+                    if _stream_id not in self._laststrid:
+                        logger.info('(%s) CALL DROPPED BY %s -- PEER: %s SUBSCRIBER: %s TGID: %s TS%s STREAM ID: %s',
+                                    self._system, _acl, int_id(_peer_id), int_id(_rf_src),
+                                    int_id(_dst_id), _slot, int_id(_stream_id))
+                        self._laststrid.append(_stream_id)
+
                 if self._CONFIG['GLOBAL']['USE_ACL']:
                     if not acl_check(_rf_src, self._CONFIG['GLOBAL']['SUB_ACL']):
-                        if _stream_id not in self._laststrid:
-                            logger.info('(%s) CALL DROPPED WITH STREAM ID %s FROM SUBSCRIBER %s BY GLOBAL ACL', self._system, int_id(_stream_id), int_id(_rf_src))
-                            self._laststrid.append(_stream_id)
-                        return
+                        return _drop('GLOBAL SUBSCRIBER ACL')
                     # A private (unit) call's destination is a subscriber, not a talkgroup:
                     # talkgroup ACLs do not apply. Which systems may carry one is rules.UNIT
                     # (bridge.py checks it on OpenBridge ingress too).
                     if _slot == 1 and _call_type != 'unit' and not acl_check(_dst_id, self._CONFIG['GLOBAL']['TG1_ACL']):
-                        if _stream_id not in self._laststrid:
-                            logger.info('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY GLOBAL TS1 ACL', self._system, int_id(_stream_id), int_id(_dst_id))
-                            self._laststrid.append(_stream_id)
-                        return
+                        return _drop('GLOBAL TS1 ACL')
                 if self._config['USE_ACL']:
                     if not acl_check(_rf_src, self._config['SUB_ACL']):
-                        if _stream_id not in self._laststrid:
-                            logger.info('(%s) CALL DROPPED WITH STREAM ID %s FROM SUBSCRIBER %s BY SYSTEM ACL', self._system, int_id(_stream_id), int_id(_rf_src))
-                            self._laststrid.append(_stream_id)
-                        return
+                        return _drop('SYSTEM SUBSCRIBER ACL')
                     if _call_type != 'unit' and not acl_check(_dst_id, self._config['TG1_ACL']):
-                        if _stream_id not in self._laststrid:
-                            logger.info('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY SYSTEM ACL', self._system, int_id(_stream_id), int_id(_dst_id))
-                            self._laststrid.append(_stream_id)
-                        return
+                        return _drop('SYSTEM TS1 ACL')
 
                 # Userland actions -- typically this is the function you subclass for an application
                 self.dmrd_received(_peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data)
+            elif _sockaddr != self._config['TARGET_SOCK']:
+                logger.info('(%s) OpenBridge packet from unexpected source %s:%s (expected TARGET_IP:TARGET_PORT %s:%s), packet discarded', self._system, _sockaddr[0], _sockaddr[1], self._config['TARGET_SOCK'][0], self._config['TARGET_SOCK'][1])
             else:
-                logger.info('(%s) OpenBridge HMAC failed, packet discarded - OPCODE: %s DATA: %s HMAC LENGTH: %s HMAC: %s', self._system, _packet[:4], repr(_packet[:53]), len(_packet[53:]), repr(_packet[53:])) 
+                logger.info('(%s) OpenBridge HMAC failed (PASSPHRASE mismatch?), packet discarded - OPCODE: %s DATA: %s HMAC LENGTH: %s HMAC: %s', self._system, _packet[:4], repr(_packet[:53]), len(_packet[53:]), repr(_packet[53:]))
 
 
 #************************************************
@@ -246,10 +289,16 @@ class HBSYSTEM(asyncio.DatagramProtocol):
             self._repeaters = self._CONFIG['SYSTEMS'][self._system]['REPEATERS']
             self._reported_peers = set()   # peer ids last reported 'connected' to the dashboard
             self._ping_q = {}              # peer id -> [recv, missed, last_t]: decaying ping-quality state
+            self._refused = {}             # (source IP, reason) -> when last logged; see _refuse
             self.send_system = self.send_repeaters
             self.maintenance_loop = self.server_maintenance_loop
-            self.datagram_received = self.server_datagram_received
             self.dereg = self.server_dereg
+            # Chosen once here, so neither kind of system tests its login type per packet.
+            if self._config.get('LOGIN', 'HBP') == 'DMRC':
+                self.datagram_received = self.dmrc_server_datagram_received
+                self._warn_dmrc_system()
+            else:
+                self.datagram_received = self.server_datagram_received
 
         elif self._config['MODE'] == 'OUTBOUND':
             self._stats = self._config['STATS']
@@ -404,33 +453,100 @@ class HBSYSTEM(asyncio.DatagramProtocol):
             _packet = b''.join([_packet[:11], self._config['RADIO_ID'], _packet[15:]])
         self.transport.sendto(_packet, self._config['SERVER_SOCKADDR'])
 
+    # --- XLX reflector module linking ---------------------------------------
+    #
+    # An XLX reflector selects its module (room) with an in-band private call to
+    # 4000+module on TS2 -- there is no field for it in the login handshake and no
+    # acknowledgement of any kind. The call is 5 DMRD frames sharing one stream ID:
+    # 3x VOICE_LC_HEADER then 2x TERMINATOR_WITH_LC.
+    #
+    # xlxd validates each frame at cdmrmmdvmprotocol.cpp:636-655 and silently drops
+    # anything failing: the packet must be exactly 55 bytes, DATA_SYNC frame type,
+    # TS2, slot type VOICE_LC_HEADER, and carry a real DMR data sync pattern. Only
+    # the header frames are parsed for the link command (the terminators have slot
+    # type 2 and are ignored); they are sent to frame the call correctly.
+    #
+    # xlxd reads the destination from the DMRD header and never decodes the LC (its
+    # BPTC decode is commented out), but we build the LC honestly from the same
+    # src/dst so the packet is not self-contradictory.
+    def send_xlx_link(self, _dst_id):
+        _src_id = int_id(self._config['RADIO_ID'])
+        _cc = int(self._config['COLORCODE'])
+        _stream_id = bytes([randint(0, 255) for _ in range(4)])
+        _lc = b''.join([LC_OPT_U, _dst_id.to_bytes(3, 'big'), _src_id.to_bytes(3, 'big')])
+
+        for _seq in range(5):
+            _term = _seq >= 3
+            _payload = bptc.encode_terminator_lc(_lc) if _term else bptc.encode_header_lc(_lc)
+            _st = xlx_slot_type(_cc, 2 if _term else 1)
+            # 33-byte burst: info | slot type | sync | slot type | info
+            _burst = _payload[0:98] + _st[0:10] + BS_DATA_SYNC + _st[10:20] + _payload[98:196]
+            # TS2 | private call | DATA_SYNC | slot type
+            _bits = 0x80 | 0x40 | 0x20 | (0x02 if _term else 0x01)
+            self.send_server(b''.join([
+                DMRD,
+                _seq.to_bytes(1, 'big'),
+                _src_id.to_bytes(3, 'big'),
+                _dst_id.to_bytes(3, 'big'),
+                self._config['RADIO_ID'],
+                _bits.to_bytes(1, 'big'),
+                _stream_id,
+                _burst.tobytes(),
+                b'\x00\x00',            # xlxd requires exactly 55 bytes
+            ]))
+
+    # Bind this connection to its configured XLX module. Sent on every transition
+    # into CONNECTION == 'YES', because the binding is per-session state on xlxd and
+    # is lost on any re-login.
+    #
+    # The unlink is not optional. While a client already holds a module, xlxd
+    # discards a link naming a different one and rewrites the header to the module
+    # already held (cdmrmmdvmprotocol.cpp:297-325) -- so on any reconnect where the
+    # old binding survives, link-only would silently leave us in the previous room.
+    def xlx_link_module(self):
+        if not self._config.get('XLX_MODULE'):
+            return
+        _module = self._config['XLX_MODULE']
+        _dst_id = XLX_TG_BASE + (ord(_module) - ord('A')) + 1
+        self.send_xlx_link(XLX_UNLINK)
+        self.send_xlx_link(_dst_id)
+        # This log line is the only evidence the link was attempted: xlxd never
+        # acknowledges it and no frame on the wire identifies the module.
+        logger.info('(%s) XLX module link sent: unlink then module %s (TG %s) -- no acknowledgement '
+                    'exists, confirm on the reflector dashboard', self._system, _module, _dst_id)
+
     def dmrd_received(self, _peer_id, _rf_src, _dst_id, _seq, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
         """Override in a subclass to handle inbound DMRD frames."""
 
     # Apply GLOBAL then SYSTEM ACLs to an inbound DMRD frame. Returns True if the
     # call must be dropped (logging each dropped stream only once per slot), else False.
     # Used by both the server and outbound receive paths, which share identical ACL logic.
-    def dmrd_acl_check(self, _rf_src, _dst_id, _slot, _stream_id):
-        def _drop(_msg, _id):
+    def dmrd_acl_check(self, _peer_id, _rf_src, _dst_id, _slot, _stream_id):
+        # Every drop line carries the whole identity of the frame -- peer, subscriber,
+        # TGID, slot -- and not just the one field the ACL matched on: the operator
+        # reading the log has to know which repeater and which radio to go talk to.
+        def _drop(_acl):
             if self._laststrid[_slot] != _stream_id:
-                logger.info(_msg, self._system, int_id(_stream_id), int_id(_id))
+                logger.info('(%s) CALL DROPPED BY %s -- PEER: %s SUBSCRIBER: %s TGID: %s TS%s STREAM ID: %s',
+                            self._system, _acl, int_id(_peer_id), int_id(_rf_src),
+                            int_id(_dst_id), _slot, int_id(_stream_id))
                 self._laststrid[_slot] = _stream_id
             return True
 
         if self._CONFIG['GLOBAL']['USE_ACL']:
             if not acl_check(_rf_src, self._CONFIG['GLOBAL']['SUB_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s FROM SUBSCRIBER %s BY GLOBAL ACL', _rf_src)
+                return _drop('GLOBAL SUBSCRIBER ACL')
             if _slot == 1 and not acl_check(_dst_id, self._CONFIG['GLOBAL']['TG1_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY GLOBAL TS1 ACL', _dst_id)
+                return _drop('GLOBAL TS1 ACL')
             if _slot == 2 and not acl_check(_dst_id, self._CONFIG['GLOBAL']['TG2_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY GLOBAL TS2 ACL', _dst_id)
+                return _drop('GLOBAL TS2 ACL')
         if self._config['USE_ACL']:
             if not acl_check(_rf_src, self._config['SUB_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s FROM SUBSCRIBER %s BY SYSTEM ACL', _rf_src)
+                return _drop('SYSTEM SUBSCRIBER ACL')
             if _slot == 1 and not acl_check(_dst_id, self._config['TG1_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY SYSTEM TS1 ACL', _dst_id)
+                return _drop('SYSTEM TS1 ACL')
             if _slot == 2 and not acl_check(_dst_id, self._config['TG2_ACL']):
-                return _drop('(%s) CALL DROPPED WITH STREAM ID %s ON TGID %s BY SYSTEM TS2 ACL', _dst_id)
+                return _drop('SYSTEM TS2 ACL')
         return False
 
     def server_dereg(self):
@@ -467,7 +583,7 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                 _dtype_vseq = (_bits & 0xF) # data, 1=voice header, 2=voice terminator; voice, 0=burst A ... 5=burst F
                 _stream_id = _data[16:20]
                 # ACL Processing
-                if self.dmrd_acl_check(_rf_src, _dst_id, _slot, _stream_id):
+                if self.dmrd_acl_check(_peer_id, _rf_src, _dst_id, _slot, _stream_id):
                     return
 
                 # The basic purpose of a server is to repeat to the repeaters
@@ -590,60 +706,11 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                     logger.warning('(%s) Repeater info from Radio ID that has not logged in: %s', self._system, int_id(_peer_id))
 
         elif _command == DMRC:
-            # MMDVMHost's direct "DMRC" login: no RPTL/RPTK/RPTC exchange and no
-            # RPTPING. The repeater re-sends its DMRC config every ~10 s, and that
-            # re-send is its keepalive. So a repeater already registered is checked
-            # first: counting it against MAX_REPEATERS (as before) NAK'd every
-            # keepalive of the only repeater on a MAX_REPEATERS: 1 system, which then
-            # timed out and logged in again every ~20 s.
-            _peer_id = _data[4:8]
-            if not (acl_check(_peer_id, self._CONFIG['GLOBAL']['REG_ACL']) and acl_check(_peer_id, self._config['REG_ACL'])):
-                self.transport.sendto(b''.join([MSTNAK, _peer_id]), _sockaddr)
-                logger.warning('(%s) Invalid DMRC Login or Update from %s Radio ID: %s Denied by Registation ACL', self._system, _sockaddr[0], int_id(_peer_id))
-            elif _peer_id in self._repeaters:
-                _this_repeater = self._repeaters[_peer_id]
-                _now = time()
-                if _this_repeater['SOCKADDR'] != _sockaddr:
-                    # Its NAT mapping moved: follow it, or our traffic goes to the old port.
-                    logger.info('(%s) DMRC repeater %s (%s) moved from %s:%s to %s:%s', self._system,
-                                _this_repeater['CALLSIGN'], int_id(_peer_id), _this_repeater['IP'],
-                                _this_repeater['PORT'], _sockaddr[0], _sockaddr[1])
-                    _this_repeater.update({'SOCKADDR': _sockaddr, 'IP': _sockaddr[0], 'PORT': _sockaddr[1]})
-                self._note_ping(_peer_id, _now, _this_repeater['LAST_PING'])
-                _this_repeater['PINGS_RECEIVED'] += 1
-                _this_repeater['LAST_PING'] = _now
-                logger.debug('(%s) Received DMRC update from repeater %s (%s)', self._system, _this_repeater['CALLSIGN'], int_id(_peer_id))
-            elif len(self._repeaters) < self._config['MAX_REPEATERS']:
-                self._repeaters.update({_peer_id: {
-                    'CONNECTION': 'YES',
-                    'CONNECTED': time(),
-                    'PINGS_RECEIVED': 0,
-                    'LAST_PING': time(),
-                    'SOCKADDR': _sockaddr,
-                    'IP': _sockaddr[0],
-                    'PORT': _sockaddr[1],
-                    'SALT': 0,
-                    'RADIO_ID': str(int(ahex(_peer_id), 16)),
-                    'CALLSIGN': _data[8:16],
-                    'RX_FREQ': _data[16:25],
-                    'TX_FREQ': _data[25:34],
-                    'TX_POWER': _data[34:36],
-                    'COLORCODE': _data[36:38],
-                    'LATITUDE': b'',
-                    'LONGITUDE': b'',
-                    'HEIGHT': b'',
-                    'LOCATION': b'',
-                    'DESCRIPTION': '',
-                    'SLOTS': bytes([_data[38]]),
-                    'URL': b'',
-                    'SOFTWARE_ID': _data[39:79],
-                    'PACKAGE_ID': _data[79:119],
-                }})
-                logger.info('(%s) DMRC login from %s. DMRC HBP PDU: %s', self._system, int_id(_peer_id), ahex(_data))
-                self.report_peer_deltas()   # report the new peer immediately, as RPTC does
-            else:
-                self.transport.sendto(b''.join([MSTNAK, _peer_id]), _sockaddr)
-                logger.warning('(%s) Invalid DMRC Login from %s Radio ID: %s Denied, Maximum number of repeaters exceeded', self._system, _sockaddr[0], int_id(_peer_id))
+            # MMDVMHost's DMRGateway link (Type=Gateway), sent here in place of an HBP
+            # login. It carries no password, so only a LOGIN: DMRC system takes it.
+            self._refuse(_sockaddr, 'DMRC packet (MMDVMHost Type=Gateway, no password) from %s:%s Radio ID: %s refused: this system is LOGIN: HBP. '
+                         'Use DMRGateway, or MMDVMHost Type=Direct with the PASSPHRASE (LOGIN: DMRC is possible but discouraged; see CONFIGURING.md)',
+                         _sockaddr[0], _sockaddr[1], int_id(_data[4:8]))
 
         elif _command == RPTP:    # RPTPing -- repeater is pinging us
                 _peer_id = _data[7:11]
@@ -676,8 +743,129 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                 _rf_src = _data[8:11]
                 logger.info('(%s) Recieved DMR Talker Alias from repeater %s, subscriber %s', self._system, self._repeaters[_peer_id]['CALLSIGN'], int_id(_rf_src))
 
+        elif _command == DMRP:
+            self._refuse(_sockaddr, 'DMRP packet from %s:%s refused: MMDVMHost (Type=Gateway) expects a DMRGateway here, not an HBP server. '
+                         'Use DMRGateway', _sockaddr[0], _sockaddr[1])
+
         else:
             logger.error('(%s) Unrecognized command. Raw HBP PDU: %s', self._system, ahex(_data))
+
+    # Aliased in __init__ to datagram_received if system is a LOGIN: DMRC server.
+    #
+    # MMDVMHost's DMRGateway link (Type=Gateway) pointed at us in place of a DMRGateway.
+    # There is no login: from start-up MMDVMHost sends DMRD, and every 10 s a DMRC
+    # packet with its ID and config, which is also its only keepalive. It sends no
+    # RPTPING and ignores everything we send it but DMRD, MSTNAK included, so refusals
+    # are logged here and not answered. Its DMRA and DMRG (talker alias, position)
+    # carry no repeater ID and are not used. HBP login packets are refused: a system
+    # is HBP or DMRC, never both, so password logins never share a system with these.
+    def dmrc_server_datagram_received(self, _data, _sockaddr):
+        _command = _data[:4]
+        if _command == DMRD:
+            self.server_datagram_received(_data, _sockaddr)
+        elif _command == DMRC:
+            self._dmrc_received(_data, _sockaddr)
+        elif _command == DMRA or _command == DMRG:
+            pass
+        elif _command == DMRP:
+            self._refuse(_sockaddr, 'DMRP packet from %s:%s refused: MMDVMHost from 2026-07 on sends DMRP, which carries no repeater ID, '
+                         'in place of DMRC, and cannot log in here. Use DMRGateway', _sockaddr[0], _sockaddr[1])
+        else:
+            if _command == RPTL:
+                self.transport.sendto(b''.join([MSTNAK, _data[4:8]]), _sockaddr)
+            self._refuse(_sockaddr, 'HBP packet from %s:%s refused: this system is LOGIN: DMRC and takes only MMDVMHost DMRC logins. Raw PDU: %s',
+                         _sockaddr[0], _sockaddr[1], ahex(_data[:12]))
+
+    def _dmrc_received(self, _data, _sockaddr):
+        _peer_id = _data[4:8]
+        if len(_data) < DMRC_LEN:
+            self._refuse(_sockaddr, 'DMRC packet of %s bytes from %s:%s refused: expected %s', len(_data), _sockaddr[0], _sockaddr[1], DMRC_LEN)
+            return
+        if not (acl_check(_peer_id, self._CONFIG['GLOBAL']['REG_ACL']) and acl_check(_peer_id, self._config['REG_ACL'])):
+            self._refuse(_sockaddr, 'DMRC login from %s:%s Radio ID: %s denied by registration ACL', _sockaddr[0], _sockaddr[1], int_id(_peer_id))
+            return
+
+        _this_repeater = self._repeaters.get(_peer_id)
+        if _this_repeater is not None:
+            # A re-send from a registered repeater: its keepalive.
+            if _this_repeater['SOCKADDR'] != _sockaddr:
+                if _this_repeater['IP'] != _sockaddr[0]:
+                    # Anyone can send a DMRC with any ID, so a new IP address does not
+                    # take a repeater over. A repeater that has really moved logs in
+                    # again from its new address once the old registration times out.
+                    self._refuse(_sockaddr, 'DMRC from %s:%s for repeater %s (%s), registered from %s, ignored. If it has moved, '
+                                 'it logs in again from the new address when the old one times out', _sockaddr[0], _sockaddr[1],
+                                 _this_repeater['CALLSIGN'], int_id(_peer_id), _this_repeater['IP'])
+                    return
+                # Same address, new port: its NAT mapping moved. Follow it, or our
+                # traffic goes to the old port.
+                logger.info('(%s) DMRC repeater %s (%s) moved from port %s to %s', self._system,
+                            _this_repeater['CALLSIGN'], int_id(_peer_id), _this_repeater['PORT'], _sockaddr[1])
+                _this_repeater.update({'SOCKADDR': _sockaddr, 'PORT': _sockaddr[1]})
+            _now = time()
+            self._note_ping(_peer_id, _now, _this_repeater['LAST_PING'])
+            _this_repeater['PINGS_RECEIVED'] += 1
+            _this_repeater['LAST_PING'] = _now
+            logger.debug('(%s) Received DMRC keepalive from repeater %s (%s)', self._system, _this_repeater['CALLSIGN'], int_id(_peer_id))
+            return
+
+        if len(self._repeaters) >= self._config['MAX_REPEATERS']:
+            self._refuse(_sockaddr, 'DMRC login from %s:%s Radio ID: %s denied: maximum number of repeaters reached', _sockaddr[0], _sockaddr[1], int_id(_peer_id))
+            return
+
+        _now = time()
+        self._repeaters[_peer_id] = {
+            'CONNECTION': 'YES',
+            'CONNECTED': _now,
+            'PINGS_RECEIVED': 0,
+            'LAST_PING': _now,
+            'SOCKADDR': _sockaddr,
+            'IP': _sockaddr[0],
+            'PORT': _sockaddr[1],
+            'SALT': 0,
+            'RADIO_ID': str(int(ahex(_peer_id), 16)),
+            'CALLSIGN': _data[8:16],
+            'RX_FREQ': _data[16:25],
+            'TX_FREQ': _data[25:34],
+            'TX_POWER': _data[34:36],
+            'COLORCODE': _data[36:38],
+            'LATITUDE': b'',
+            'LONGITUDE': b'',
+            'HEIGHT': b'',
+            'LOCATION': b'',
+            'DESCRIPTION': '',
+            'SLOTS': _data[38:39],
+            'URL': b'',
+            'SOFTWARE_ID': _data[39:79],
+            'PACKAGE_ID': _data[79:119],
+        }
+        logger.info('(%s) DMRC login (no password) from repeater %s (%s) at %s:%s', self._system,
+                    _data[8:16], int_id(_peer_id), _sockaddr[0], _sockaddr[1])
+        logger.debug('(%s) DMRC PDU: %s', self._system, ahex(_data))
+        self.report_peer_deltas()   # report the new peer immediately, as RPTC does
+
+    # Log a refusal that its sender will repeat, at most once per source IP and reason
+    # every REFUSE_LOG_INTERVAL seconds. _msg is a constant format string, and is the reason.
+    def _refuse(self, _sockaddr, _msg, *_args):
+        _key = (_sockaddr[0], _msg)
+        _now = time()
+        if _now - self._refused.get(_key, 0) < REFUSE_LOG_INTERVAL:
+            return
+        if len(self._refused) >= REFUSE_LOG_MAX:
+            self._refused.clear()
+        self._refused[_key] = _now
+        logger.warning('(%s) ' + _msg + ' (repeats from this address not logged for %s min)',
+                       self._system, *_args, REFUSE_LOG_INTERVAL // 60)
+
+    def _warn_dmrc_system(self):
+        logger.warning('(%s) LOGIN: DMRC. Repeaters log in to this system with no password and no challenge, '
+                       'so anyone who can send a packet with a spoofed source address can register an ID and send '
+                       'traffic. PASSPHRASE is not used. This is discouraged; see CONFIGURING.md', self._system)
+        if not (config.reg_acl_names_peers(self._CONFIG['GLOBAL']['REG_ACL'])
+                or config.reg_acl_names_peers(self._config['REG_ACL'])):
+            logger.warning('(%s) *** LOGIN: DMRC WITH AN OPEN REG_ACL. Neither this system\'s REG_ACL nor the GLOBAL '
+                           'one is a PERMIT list of radio IDs, so ANYONE ON THE INTERNET CAN REGISTER ON THIS SYSTEM '
+                           'AND SEND TRAFFIC. Set REG_ACL: PERMIT:<your repeater IDs> ***', self._system)
 
     # Aliased in __init__ to datagram_received if system is an outbound client
     def outbound_datagram_received(self, _data, _sockaddr):
@@ -705,7 +893,7 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                     _stream_id = _data[16:20]
 
                     # ACL Processing
-                    if self.dmrd_acl_check(_rf_src, _dst_id, _slot, _stream_id):
+                    if self.dmrd_acl_check(_peer_id, _rf_src, _dst_id, _slot, _stream_id):
                         return
 
 
@@ -770,6 +958,8 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                             self._stats['CONNECTION'] = 'YES'
                             self._stats['CONNECTED'] = time()
                             logger.info('(%s) Connection to Server Completed', self._system)
+                            # Must follow the flag: send_server drops DMRD unless 'YES'
+                            self.xlx_link_module()
 
                     else:
                         self._stats['CONNECTION'] = 'NO'
@@ -782,6 +972,9 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                         self._stats['CONNECTION'] = 'YES'
                         self._stats['CONNECTED'] = time()
                         logger.info('(%s) Connection to Server Completed with options', self._system)
+                        # Second link site: an XLX system may also carry OPTIONS, and
+                        # this path bypasses the one above entirely.
+                        self.xlx_link_module()
                     else:
                         self._stats['CONNECTION'] = 'NO'
                         logger.error('(%s) Server ACK Contained wrong ID - Connection Reset', self._system)
@@ -814,8 +1007,13 @@ class HBSYSTEM(asyncio.DatagramProtocol):
 
 
 # Decode a bytes config field to a stripped str; pass through non-bytes.
+#
+# Strips NUL as well as whitespace: str.strip() takes whitespace only, and a
+# client that NUL-pads the RPTC blob would otherwise reach consumers as
+# "W0UK\u0000\u0000\u0000\u0000" in the JSON, or raise in float() on a
+# latitude. Log lines keep the raw bytes, where such a client stays visible.
 def _s(_v):
-    return _v.decode('utf-8', errors='ignore').strip() if isinstance(_v, (bytes, bytearray)) else _v
+    return _v.decode('utf-8', errors='ignore').strip('\x00').strip() if isinstance(_v, (bytes, bytearray)) else _v
 
 
 # JSON-serializable view of a single connected repeater. Shared by the full

@@ -35,6 +35,7 @@ and its state is remembered in your browser.
 | Source | The source repeater/peer the call entered on (callsign and ID if known). |
 | TS | The timeslot the call used. |
 | Talkgroup | The destination talkgroup (name and ID), or subscriber for a unit call. |
+| Signal | How well the repeater received the caller (see **Signal** under **Call cell**): the live reading while the call is active, then the call's final reading. Blank when there is no reading, e.g. for calls arriving over OpenBridge. |
 | When | **Active** while the call is in progress, otherwise how long ago it was heard. |
 
 ---
@@ -102,7 +103,17 @@ The colored box shown in the TS1/TS2 columns (and, as chips, under OpenBridge).
 | Top line | Call type (**Group** or **Unit**) · source · destination, using callsigns / talkgroup names where known. For a group call the destination is a talkgroup; for a unit (private) call it's another subscriber. |
 | Bottom line | The source's raw radio ID · elapsed call time (ticking live). |
 | Color | **Green** = RX (this system/peer is the one transmitting in). **Red** = TX (the call is going out to this system — i.e. it's hearing repeated traffic). |
+| Signal (right of the top line) | On an **RX** cell only: how well the repeater is receiving the caller over the air. A 4-bar meter and the signal level in dBm (e.g. `−71`), colored green down to −106 dBm, amber down to −113 dBm, and red below that; bars at −85 / −95 / −105 / −115 dBm. Then the bit error rate, e.g. `0.8%`: green up to 2% (not audible), amber above that, red at 5% and above, where audio degrades quickly. Updated every few seconds while the call is live. During hang time the cell keeps the call's final reading, on the repeater that received it. |
 | `— idle —` | No active call on that slot. |
+
+The signal readout appears only when there is a reading. It comes from the
+repeater's own report, so it's shown only for calls received directly from a
+repeater or hotspot on this server — never for calls arriving over OpenBridge,
+which carries no signal information. Some sources report the level only at the
+start and end of a call (IPSC repeaters via ipsc2hbp, for example), so the level
+shown is the last one reported. The bit error rate is shown only when errors were
+counted: no BER shown means no bit errors were seen, or the source doesn't measure
+them.
 
 A call that ends normally clears immediately. If a terminator is lost, the
 dashboard drops the stale call after ~30 s so it can't linger forever (HBlink3
@@ -114,8 +125,8 @@ for a non-local dashboard or a feed interruption).
 ## Conference Bridges
 
 One table per conference bridge defined in `rules.py`, with a row per member
-system. (Empty if you're running `bridge_all` or standalone `hblink.py`, which
-have no conference-bridge rules.)
+system. (Empty if you're running standalone `hblink.py`, which has no
+conference-bridge rules.)
 
 | Column | Meaning |
 |---|---|

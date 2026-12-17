@@ -2,20 +2,24 @@
 
 HBlink3 is an open-source implementation of the DMR **HomeBrew Repeater Protocol (HBP)** in Python 3. It acts as an HBP server and/or client and routes calls between MMDVM-based DMR systems, working as a **transit / conference-bridge router** — traffic is selectively routed from ingress systems to egress systems according to a rules file. It can also connect to other HBlink3 and similar systems via **OpenBridge**.
 
-> **Which HBlink?** HBlink3 is "system-oriented" and built for **transit routing and conference bridging** between networks. Its companion, **HBlink4** (by the same author), is a repeater-oriented **endpoint server** for running a single end-point network with no granudlar transit routing. Pick the one that matches your role.
+> **Which HBlink?** HBlink3 is not an older HBlink4. They implement two different network models:
+> - **HBlink3: transit routing between networks.** It works like the Internet: each HBlink3 domain is like an autonomous system, and OpenBridge links domains together the way routers connect at network boundaries. An HBlink3 system is a group of repeaters sharing one administrative policy, which is how many operators want their DMR systems to work. `hblink.py` is a protocol stack, and `bridge.py` is the router built on it. You can build your own applications on the same stack.
+> - **HBlink4: your network's own server.** A club or regional network runs it for its own talkgroups, and repeaters and hotspots use DMRGateway to reach other networks directly. For many repeaters that each set their own linking, HBlink4's per-connection model fits better.
+>
+> Many networks will want both. KS-DMR runs HBlink4 for DMRGateway-connected hotspots and repeaters, and HBlink3 for the repeaters it owns and links.
 
-> ⚠️ **Upgrading? Two breaking config changes to know about.**
+> ⚠️ **Upgrading? Three breaking config changes to know about.**
 > 1. **OpenBridge routing moved** — `MODE: OPENBRIDGE` systems are no longer inline `BRIDGES` members in `rules.py`; they now live in a dedicated **`OBP_BRIDGES`** table. Old configs stop with a clear startup error. Run **`python tools/migrate_obp_rules.py`** to convert your `rules.py` automatically, or see [CONFIGURING.md](CONFIGURING.md#obp_bridges).
 > 2. **System modes renamed** — `MASTER`→**`SERVER`** and `PEER`/`CLIENT`→**`OUTBOUND`** (`OPENBRIDGE` unchanged). Update the `MODE:` line of each stanza in `hblink.cfg`.
+> 3. **MMDVMHost `DMRC` connections are off by default.** MMDVMHost repeaters in `Type=Gateway` mode, connecting straight to HBlink3 without DMRGateway, are now refused. They can be accepted only on a `SERVER` system of their own with `LOGIN: DMRC`, which has **no password** and is strongly discouraged. **`LOGIN: DMRC` is transitional and will be removed in a future release.** MMDVMHost stopped sending `DMRC` in build 20260713, so the move to DMRGateway is coming anyway. See [CONFIGURING.md](CONFIGURING.md#login-dmrc-mmdvmhost-gateway-mode-logins-discouraged).
 >
-> Your `hblink.cfg`/`rules.py` are git-ignored, so a `git pull` won't touch them — but the new code won't accept the old values. Non-OpenBridge configs need only change (2).
+> Your `hblink.cfg`/`rules.py` are git-ignored, so a `git pull` won't touch them — but the new code won't accept the old values. Non-OpenBridge configs need only change (2); change (3) matters only if MMDVMHost repeaters connect without DMRGateway.
 
 ## Applications
 
 | Program | Purpose |
 |---|---|
 | `bridge.py` | The main application: a configurable conference-bridge call router with dynamic on/off triggering, timeouts, and private (unit) call routing. |
-| `bridge_all.py` | A simple proxy that forwards all traffic between every configured system — makes several repeaters appear as one. |
 | `hblink.py` | The protocol core. Runs standalone as a server/outbound system for testing, and is the module the applications are built on. |
 
 ## Features
@@ -108,6 +112,17 @@ information -- preferencing voice quality and integrity over all else.
 **Future:** Currently, most hams appear to prefer/additinoally use a static 
 database for ID to callsign mapping. Inclusion of Talker Alias may be 
 considered in the future.
+
+## Companion programs
+
+Separate repositories by the same author. All are small, dependency-free C
+programs that run alongside HBlink3 and connect to it over the network.
+
+| Program | Purpose |
+|---|---|
+| [dmr-talkback](https://github.com/n0mjs710/dmr-talkback) | Voice test ("echo") endpoint. Connects as an ordinary HBP repeater, records a call and plays it back so the caller hears their own audio. Answers group calls, private (unit) calls, or both. Give it a dedicated bridge for its talkgroup in `rules.py`. |
+| [ipsc2hbpc](https://github.com/n0mjs710/ipsc2hbpc) | IPSC ⇄ HBP translator. Connects Motorola IPSC systems (and c-Bridge IPSC peers) to an HBlink3 system. |
+| [cc2obp](https://github.com/n0mjs710/cc2obp) | c-Bridge CC-CC ⇄ OpenBridge translator. Peers an HBlink3 OpenBridge system with a c-Bridge over its native CC-CC link. |
 
 ## Requirements
 

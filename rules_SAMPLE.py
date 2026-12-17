@@ -43,25 +43,65 @@ Read a row as "on THIS OpenBridge, this TGID *is* this bridge." That one fact is
 the route in BOTH directions and the filter: a TGID not listed for an OBP is
 dropped (fail-closed). At startup bridge.py expands each row into a bridge member
 for you. Notes:
-    * TS defaults to 1 (OBP "no timeslot" placeholder). To override: (TGID, TS).
+    * There is no TS column, and that is deliberate -- see below.
     * The OBP system name must be an enabled MODE: OPENBRIDGE system in hblink.cfg.
     * Leaving an OBP system as an inline BRIDGES member above is a startup ERROR.
     * On one OBP, a TGID may map to only one bridge (a fork duplicates the stream)
       -> startup ERROR. A bridge carrying different TGIDs on two OBPs (renumber in
       transit) is allowed but logs a WARNING.
     * OBP_BRIDGES is optional -- omit it or leave it {} if you run no OpenBridges.
+
+No timeslot is configurable here. OpenBridge group traffic is TS1 on the wire by
+protocol -- the slot bit is a convention on a trunk that multiplexes streams by
+stream-id, so it carries no meaning and every known implementation forces it to 1.
+Which local timeslot a talkgroup lands on is decided by the RECEIVER, from the TGID.
+In HBlink3 that decision is the TS on the bridge's REPEATER/SERVER member in BRIDGES
+above, and bridge.py flips the slot bit to match on the way out -- so "TGID 3129
+arrives over the trunk and lands on TS2 locally" is written as TS 2 on that member,
+with the OBP row naming the TGID alone. A TS on an OBP row could only ever disagree
+with the wire and make the row unmatchable, silently taking a talkgroup off the air,
+so it is rejected at startup.
 '''
 
 OBP_BRIDGES = {
     # 'BACKBONE-OBP': {
     #     'WORLDWIDE': 1,
     #     'STATEWIDE': 3129,
-    #     'ENGLISH':   (13, 2),    # TGID 13 pinned to TS 2 (override)
+    #     'ENGLISH':   13,
     # },
 }
 
 '''
+XLX reflector connections also get their own table. An XLX system is a MODE:
+OUTBOUND system in hblink.cfg with an XLX_MODULE letter set; it is nailed up to
+exactly one conference bridge:
+
+    XLX_BRIDGES = { <XLX system from hblink.cfg> : <bridge name> }
+
+There is no TS or TGID column, and this is deliberate. Every XLX module presents
+as TS2/TG9 on the wire -- there is no module identifier in any frame -- so those
+values are protocol constants that bridge.py injects for you. They are not made
+configurable because a wrong value produces no visible symptom: the reflector
+never acknowledges anything, so the traffic would simply vanish. Notes:
+    * The module (A-Z) is set in hblink.cfg as XLX_MODULE, not here. One module
+      per connection; to bridge two modules, configure two systems.
+    * Leaving an XLX system as an inline BRIDGES member above is a startup ERROR.
+    * An XLX system with no other members on its bridge is a startup ERROR. This
+      is usually a mistyped bridge name.
+    * An XLX system in UNIT (below) is a startup ERROR -- a private call to the
+      reflector would change its module for everyone connected to it.
+    * No timers or ON/OFF/RESET triggers: there is no end user on the connection.
+    * XLX_BRIDGES is optional -- omit it or leave it {} if you run no reflectors.
+'''
+
+XLX_BRIDGES = {
+    # 'XLX950-D': 'WORLDWIDE',
+}
+
+'''
 UNIT: system names that should bridge unit-to-unit (individual/private) calls to each other.
+A system not listed here does not originate private calls: they are logged as
+"UNIT CALL NOT FORWARDED" and dropped. This applies to OpenBridge systems too.
 '''
 
 UNIT = ['ONE', 'TWO']
@@ -75,6 +115,7 @@ if __name__ == '__main__':
     from pprint import pprint
     pprint(BRIDGES)
     pprint(OBP_BRIDGES)
+    pprint(XLX_BRIDGES)
     print(UNIT)
 
 '''

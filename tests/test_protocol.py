@@ -27,7 +27,7 @@ import hblink
 # temporarily lowers the level within its own context).
 logging.getLogger('hblink').setLevel(logging.CRITICAL)
 from dmr_utils3.utils import bytes_3, bytes_4
-from const import RPTL, RPTK, RPTC, RPTACK, MSTNAK, DMRD, DMRC, HBPF_SLT_VHEAD, HBPF_SLT_VTERM
+from const import RPTL, RPTK, RPTC, RPTACK, MSTNAK, DMRD, DMRC, DMRP, PEER_MAX, HBPF_SLT_VHEAD, HBPF_SLT_VTERM
 
 CFG = config.build_config(os.path.join(_HERE, 'harness.cfg'))
 
@@ -153,46 +153,61 @@ class TestPeerEvents(unittest.TestCase):
         self.assertEqual(disc[0][1], 312000)
 
 
+def _dmrc_pdu(radio_id=302261, callsign=b'VE7RUC  '):
+    """An MMDVMHost DMRC packet (CDMRGatewayNetwork::writeConfig): 119 bytes."""
+    return (DMRC + bytes_4(radio_id) + callsign + b'445075000' + b'440075000' + b'01' + b'01' + b'3'
+            + b'20240210_PS4'.ljust(40) + b'MMDVM_MMDVM_HS_Dual_Hat'.ljust(40))
+
+
+def _dmrc_server(max_repeaters=1, login='DMRC', reg_acl=None):
+    import copy
+    cfg = copy.deepcopy(CFG)
+    cfg['SYSTEMS']['SERVER-1']['MAX_REPEATERS'] = max_repeaters
+    cfg['SYSTEMS']['SERVER-1']['LOGIN'] = login
+    cfg['SYSTEMS']['SERVER-1']['REPEATERS'] = {}   # other tests leave theirs in CFG
+    if reg_acl is not None:
+        cfg['SYSTEMS']['SERVER-1']['REG_ACL'] = config.acl_build(reg_acl, PEER_MAX)
+    captured = []
+
+    class Rep:
+        def send_peer(self, system, radio_id, action, info=None):
+            captured.append((system, radio_id, action))
+
+    srv = hblink.HBSYSTEM('SERVER-1', cfg, Rep())
+    srv.transport = MockDatagramTransport()
+    return srv, captured
+
+
 class TestDmrcLogin(unittest.TestCase):
-    """MMDVMHost's direct DMRC login: the config re-send every ~10 s is the keepalive.
-    VE7RUC (2026-12-15, the first MMDVM repeater) flapped every ~20 s on a
-    MAX_REPEATERS: 1 system because each re-send was counted as a new repeater."""
+    """LOGIN: DMRC: MMDVMHost's DMRGateway link (Type=Gateway) as a repeater login.
+    The DMRC re-send every 10 s is the keepalive. Keepalive handling from ve7cnc's
+    PR #6: VE7RUC (2026-12-15) flapped every ~20 s on a MAX_REPEATERS: 1 system
+    because each re-send was counted as a new repeater."""
 
-    # The PDU VE7RUC sent (Pi-Star 4 MMDVMHost 20240210), padded to full length.
-    PDU = bhex('444d524300049cb55645375255432020343435303735303030343430303735303030303130313332303234303231305f505334') + b' ' * 80
     PID = bytes_4(302261)
+    ADDR = ('203.0.113.5', 33536)
 
-    def _server(self, max_repeaters=1):
-        import copy
-        cfg = copy.deepcopy(CFG)
-        cfg['SYSTEMS']['SERVER-1']['MAX_REPEATERS'] = max_repeaters
-        captured = []
-
-        class Rep:
-            def send_peer(self, system, radio_id, action, info=None):
-                captured.append((system, radio_id, action))
-
-        srv = hblink.HBSYSTEM('SERVER-1', cfg, Rep())
-        srv.transport = MockDatagramTransport()
-        return srv, captured
+    def test_pdu_is_mmdvmhost_length(self):
+        self.assertEqual(len(_dmrc_pdu()), hblink.DMRC_LEN)
 
     def test_login(self):
-        srv, cap = self._server()
-        srv.datagram_received(self.PDU, ('203.0.113.5', 33536))
-        self.assertIn(self.PID, srv._repeaters)
-        self.assertEqual(srv._repeaters[self.PID]['CALLSIGN'], b'VE7RUC  ')
-        self.assertEqual([c[2] for c in cap], ['connected'])
-        self.assertEqual(srv.transport.sent, [])               # no NAK
+        srv, cap = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        r = srv._repeaters[self.PID]
+        self.assertEqual(r['CALLSIGN'], b'VE7RUC  ')
+        self.assertEqual(r['COLORCODE'], b'01')
+        self.assertEqual(r['SLOTS'], b'3')
+        self.assertEqual(r['PACKAGE_ID'].rstrip(), b'MMDVM_MMDVM_HS_Dual_Hat')
+        self.assertEqual([c[2] for c in cap], ['connected'])   # reported at once
+        self.assertEqual(srv.transport.sent, [])               # nothing is sent back
 
     def test_resend_is_a_keepalive_not_a_second_repeater(self):
-        srv, cap = self._server()
-        addr = ('203.0.113.5', 33536)
-        srv.datagram_received(self.PDU, addr)
+        srv, cap = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
         connected = srv._repeaters[self.PID]['CONNECTED']
-        srv._repeaters[self.PID]['LAST_PING'] = 0               # as if 10 s ago and more
-        srv.datagram_received(self.PDU, addr)
+        srv._repeaters[self.PID]['LAST_PING'] = 0               # as if long ago
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
         r = srv._repeaters[self.PID]
-        self.assertEqual(srv.transport.sent, [])                # not NAK'd
         self.assertGreater(r['LAST_PING'], 0)                   # liveness refreshed
         self.assertEqual(r['PINGS_RECEIVED'], 1)
         self.assertEqual(r['CONNECTED'], connected)             # uptime keeps counting
@@ -201,18 +216,168 @@ class TestDmrcLogin(unittest.TestCase):
         self.assertEqual([c[2] for c in cap], ['connected'])
 
     def test_resend_from_a_new_port_follows_it(self):
-        srv, _ = self._server()
-        srv.datagram_received(self.PDU, ('203.0.113.5', 33536))
-        srv.datagram_received(self.PDU, ('203.0.113.5', 40000))
-        self.assertEqual(srv._repeaters[self.PID]['SOCKADDR'], ('203.0.113.5', 40000))
+        srv, _ = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        srv.datagram_received(_dmrc_pdu(), (self.ADDR[0], 40000))
+        self.assertEqual(srv._repeaters[self.PID]['SOCKADDR'], (self.ADDR[0], 40000))
+        self.assertEqual(srv._repeaters[self.PID]['PORT'], 40000)
+
+    def test_resend_from_a_new_ip_does_not_take_it_over(self):
+        # A DMRC has no password: a new address must not redirect a repeater's
+        # traffic, nor keep a dead registration alive.
+        srv, _ = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        srv._repeaters[self.PID]['LAST_PING'] = 0
+        srv.datagram_received(_dmrc_pdu(), ('198.51.100.66', 6666))
+        r = srv._repeaters[self.PID]
+        self.assertEqual(r['SOCKADDR'], self.ADDR)
+        self.assertEqual(r['LAST_PING'], 0)
+        srv.server_maintenance_loop()
+        self.assertNotIn(self.PID, srv._repeaters)
+        srv.datagram_received(_dmrc_pdu(), ('198.51.100.66', 6666))   # moved: logs in again
+        self.assertEqual(srv._repeaters[self.PID]['SOCKADDR'], ('198.51.100.66', 6666))
 
     def test_a_second_repeater_is_still_refused(self):
-        srv, _ = self._server()
-        srv.datagram_received(self.PDU, ('203.0.113.5', 33536))
-        other = self.PDU[:4] + bytes_4(302262) + self.PDU[8:]
-        srv.datagram_received(other, ('203.0.113.9', 33536))
+        srv, _ = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        srv.datagram_received(_dmrc_pdu(302262), ('203.0.113.9', 33536))
         self.assertNotIn(bytes_4(302262), srv._repeaters)
-        self.assertEqual(srv.transport.sent[-1][0][:6], MSTNAK)
+
+    def test_reg_acl_is_applied(self):
+        srv, _ = _dmrc_server(reg_acl='PERMIT:302262')
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        self.assertEqual(srv._repeaters, {})
+
+    def test_short_pdu_is_refused(self):
+        srv, _ = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu()[:91], self.ADDR)     # the 2020-08 format
+        self.assertEqual(srv._repeaters, {})
+
+    def test_dmrd_is_taken_from_a_registered_repeater(self):
+        srv, _ = _dmrc_server()
+        got = []
+        srv.dmrd_received = lambda *a: got.append(a)
+        dmrd = DMRD + b'\x00' + bytes_3(3120001) + bytes_3(9) + self.PID + bytes([HBPF_SLT_VHEAD | 0x20]) + bytes_4(1) + b'\x00' * 35
+        srv.datagram_received(dmrd, self.ADDR)
+        self.assertEqual(got, [])                                # not registered yet
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        srv.datagram_received(dmrd, self.ADDR)
+        self.assertEqual(len(got), 1)
+        srv.datagram_received(dmrd, ('198.51.100.66', 33536))    # same ID, other address
+        self.assertEqual(len(got), 1)
+
+    def test_hbp_login_is_refused(self):
+        # No mixing: a password login never shares a system with DMRC logins.
+        srv, _ = _dmrc_server(max_repeaters=10)
+        srv.datagram_received(RPTL + bytes_4(312000), ('127.0.0.1', 50000))
+        self.assertEqual(srv._repeaters, {})
+        self.assertEqual(srv.transport.sent[-1][0], MSTNAK + bytes_4(312000))
+
+    def test_dmrp_cannot_log_in(self):
+        # MMDVMHost from 2026-07 on: a 4-byte DMRP with no repeater ID.
+        srv, _ = _dmrc_server()
+        srv.datagram_received(DMRP, self.ADDR)
+        self.assertEqual(srv._repeaters, {})
+
+    def test_refusals_are_logged_once_per_address(self):
+        srv, _ = _dmrc_server()
+        srv.datagram_received(_dmrc_pdu(), self.ADDR)
+        with self.assertLogs('hblink', 'WARNING') as logs:
+            for _ in range(5):
+                srv.datagram_received(_dmrc_pdu(302262), ('203.0.113.9', 33536))
+            srv.datagram_received(_dmrc_pdu(302263), ('203.0.113.10', 33536))
+        self.assertEqual(len(logs.records), 2)
+
+
+class TestHbpSystemRefusesDmrc(unittest.TestCase):
+    """LOGIN: HBP (the default) never takes a DMRC login."""
+
+    def test_default_is_hbp(self):
+        srv = hblink.HBSYSTEM('SERVER-1', CFG, None)
+        self.assertEqual(CFG['SYSTEMS']['SERVER-1']['LOGIN'], 'HBP')
+        # The handler is chosen once, at start-up: an HBP system runs the HBP handler
+        # with no per-packet login-type test.
+        self.assertEqual(srv.datagram_received, srv.server_datagram_received)
+
+    def test_dmrc_is_not_a_login(self):
+        srv, cap = _dmrc_server(login='HBP')
+        srv.datagram_received(_dmrc_pdu(), ('203.0.113.5', 33536))
+        self.assertEqual(srv._repeaters, {})
+        self.assertEqual(cap, [])
+
+    def test_dmrc_cannot_touch_an_hbp_repeater(self):
+        # The hijack PR #6's port-follow allowed: a forged DMRC carrying the ID of a
+        # repeater that logged in with the passphrase.
+        srv = hblink.HBSYSTEM('SERVER-1', CFG, None)
+        srv.transport = MockDatagramTransport()
+        pid, addr = bytes_4(312000), ('198.51.100.1', 50000)
+        srv.datagram_received(RPTL + pid, addr)
+        salt = bytes_4(srv._repeaters[pid]['SALT'])
+        srv.datagram_received(RPTK + pid + bhex(sha256(salt + CFG['SYSTEMS']['SERVER-1']['PASSPHRASE']).hexdigest()), addr)
+        srv.datagram_received(RPTC + pid + b'GOOD    ' + b'\x00' * 300, addr)
+        srv._repeaters[pid]['LAST_PING'] = 0
+        srv.datagram_received(_dmrc_pdu(312000), ('203.0.113.66', 6666))
+        self.assertEqual(srv._repeaters[pid]['SOCKADDR'], addr)
+        self.assertEqual(srv._repeaters[pid]['LAST_PING'], 0)
+
+
+class TestLoginConfig(unittest.TestCase):
+    """The LOGIN setting in config.py."""
+
+    def _parse(self, mode='SERVER', login=None):
+        import configparser
+        p = configparser.ConfigParser()
+        p.add_section('S')
+        p.set('S', 'MODE', mode)
+        if login is not None:
+            p.set('S', 'LOGIN', login)
+        return config._parse_login(p, 'S')
+
+    def test_absent_is_hbp(self):
+        self.assertEqual(self._parse(), 'HBP')
+
+    def test_values(self):
+        self.assertEqual(self._parse(login='dmrc'), 'DMRC')
+        self.assertEqual(self._parse(login=' HBP '), 'HBP')
+
+    def test_unknown_value_is_fatal(self):
+        with self.assertRaises(SystemExit):
+            self._parse(login='GATEWAY')
+
+    def test_login_off_a_server_is_fatal(self):
+        for mode in ('OUTBOUND', 'OPENBRIDGE'):
+            with self.subTest(mode=mode), self.assertRaises(SystemExit):
+                self._parse(mode=mode, login='HBP')
+
+    def test_passphrase_optional_only_for_dmrc(self):
+        import configparser, tempfile
+        p = configparser.ConfigParser()
+        p.read(os.path.join(_HERE, 'harness.cfg'))
+        p.remove_option('SERVER-1', 'PASSPHRASE')
+        for login, ok in (('DMRC', True), ('HBP', False)):
+            p.set('SERVER-1', 'LOGIN', login)
+            with self.subTest(login=login), tempfile.NamedTemporaryFile('w', suffix='.cfg') as f:
+                p.write(f)
+                f.flush()
+                if ok:
+                    self.assertEqual(config.build_config(f.name)['SYSTEMS']['SERVER-1']['LOGIN'], 'DMRC')
+                else:
+                    with self.assertRaises(SystemExit):
+                        config.build_config(f.name)
+
+    def test_reg_acl_names_peers(self):
+        for acl, names in (('PERMIT:ALL', False), ('', False), ('DENY:1', False),
+                           ('PERMIT:302261', True), ('PERMIT:3022-3029', True)):
+            with self.subTest(acl=acl):
+                self.assertEqual(config.reg_acl_names_peers(config.acl_build(acl, PEER_MAX)), names)
+
+    def test_open_reg_acl_warns_loudly(self):
+        with self.assertLogs('hblink', 'WARNING') as logs:
+            _dmrc_server()
+        self.assertTrue(any('ANYONE ON THE INTERNET' in r.getMessage() for r in logs.records))
+        with self.assertLogs('hblink', 'WARNING') as logs:
+            _dmrc_server(reg_acl='PERMIT:302261')
+        self.assertFalse(any('ANYONE ON THE INTERNET' in r.getMessage() for r in logs.records))
 
 
 class TestPingQuality(unittest.TestCase):
@@ -371,6 +536,51 @@ class TestReportingNDJSON(unittest.TestCase):
             self.assertNotIn('PASSPHRASE', sysview)
             self.assertNotIn('SUB_ACL', sysview)
 
+    def test_nul_padded_config_fields_are_stripped(self):
+        # str.strip() leaves NUL in place; unstripped it reaches consumers as
+        # "W0UK\u0000..." in the JSON and makes float() on a latitude raise.
+        peer = {
+            'CALLSIGN': b'W0UK\x00\x00\x00\x00',
+            'LOCATION': b'Lawrence, KS\x00\x00\x00\x00\x00\x00\x00\x00',
+            'RX_FREQ':  b'144850000',
+            'SLOTS':    b'3',
+        }
+        view = hblink.json_repeater(bytes_4(3120666), peer)
+        self.assertEqual(view['CALLSIGN'], 'W0UK')
+        self.assertEqual(view['LOCATION'], 'Lawrence, KS')
+        self.assertNotIn('\x00', json.dumps(view))
+
+    def test_outbound_config_blob_matches_dmrgateway_format(self):
+        # Send side: the OUTBOUND blob against DMRGateway's format string
+        # verbatim. REPEATER-1 is the harness's OUTBOUND system.
+        c = CFG['SYSTEMS']['REPEATER-1']
+        blob = b''.join([
+            c['CALLSIGN'], c['RX_FREQ'], c['TX_FREQ'], c['TX_POWER'],
+            c['COLORCODE'], c['LATITUDE'], c['LONGITUDE'], c['HEIGHT'],
+            c['LOCATION'], c['DESCRIPTION'], c['SLOTS'], c['URL'],
+            c['SOFTWARE_ID'], c['PACKAGE_ID'],
+        ])
+        expected = (
+            "%-8.8s%09u%09u%02u%02u%8.8s%9.9s%03d%-20.20s%-19.19s%c"
+            "%-124.124s%-40.40s%-40.40s" % (
+                'W1ABC', 449000000, 444000000, 25, 1, '38.0000', '-095.0000',
+                75, 'Anywhere, USA', 'harness peer', '1', 'www.w1abc.org',
+                '20170620', 'MMDVM_HBlink',
+            )
+        ).encode()
+        self.assertEqual(blob, expected)
+        self.assertEqual(len(blob), 294)
+        self.assertNotIn(0, blob)
+        self.assertEqual(c['TX_POWER'], b'25')
+        self.assertEqual(c['COLORCODE'], b'01')     # "%02u" -- not b'1 '
+        self.assertEqual(c['HEIGHT'], b'075')       # "%03d"
+
+    def test_space_padded_config_fields_still_strip(self):
+        peer = {'CALLSIGN': b'WA0EDA  ', 'LOCATION': b'Lawrence, KS        '}
+        view = hblink.json_repeater(bytes_4(312000), peer)
+        self.assertEqual(view['CALLSIGN'], 'WA0EDA')
+        self.assertEqual(view['LOCATION'], 'Lawrence, KS')
+
 
 class TestBridgeStreamEvents(unittest.TestCase):
     # BridgeReportServer.send_bridge_event() turns the CSV strings the routing
@@ -397,6 +607,122 @@ class TestBridgeStreamEvents(unittest.TestCase):
         self.assertEqual(cap[0]['action'], 'END')
         self.assertEqual(cap[0]['slot'], 2)
         self.assertEqual(cap[0]['duration'], 4.20)
+
+
+class TestOpenBridgeSlotAdmission(unittest.TestCase):
+    """OpenBridge carries all traffic on TS1 by protocol -- group and unit alike.
+    A frame arriving on TS2 is rejected at ingress; nothing admits it.
+
+    Driven through datagram_received -- the routing harness calls dmrd_received
+    directly and so bypasses this admission check.
+    """
+
+    PASSPHRASE = CFG['SYSTEMS']['OBP-1']['PASSPHRASE']
+
+    def _frame(self, *, slot, unit, stream_id=b'\x00\x00\x00\x01'):
+        # 53-byte DMRD: hdr(4) seq(1) rf_src(3) dst(3) peer(4) bits(1) sid(4) dmrpkt(33).
+        # bits: bit7 slot2, bit6 unit, bits5-4 frame type (2 = data sync), bits3-0 vseq.
+        bits = (0x80 if slot == 2 else 0) | (0x40 if unit else 0) | 0x20 | HBPF_SLT_VHEAD
+        data = b''.join([DMRD, b'\x00', bytes_3(312000), bytes_3(3100), bytes_4(3129100),
+                         bytes([bits]), stream_id, bytes(33)])
+        self.assertEqual(len(data), 53)
+        from hashlib import sha1
+        from hmac import new as hmac_new
+        return data + hmac_new(self.PASSPHRASE, data, sha1).digest()
+
+    def _obp(self):
+        """An OPENBRIDGE whose dmrd_received only records that it was reached."""
+        obp = hblink.OPENBRIDGE('OBP-1', CFG, None)
+        seen = []
+        obp.dmrd_received = lambda *a, **kw: seen.append(a)
+        return obp, seen, CFG['SYSTEMS']['OBP-1']['TARGET_SOCK']
+
+    def test_ts2_rejected(self):
+        # The regression these tests exist for: a BOTH_SLOTS setting used to admit
+        # TS2 here -- group traffic that routing then discarded silently (OBP rows
+        # are TS1), and unit traffic whose slot no peer would honor.
+        for call in ('group', 'unit'):
+            with self.subTest(call_type=call):
+                obp, seen, sock = self._obp()
+                obp.datagram_received(self._frame(slot=2, unit=(call == 'unit')), sock)
+                self.assertEqual(seen, [])
+
+    def test_ts1_accepted(self):
+        for call in ('group', 'unit'):
+            with self.subTest(call_type=call):
+                obp, seen, sock = self._obp()
+                obp.datagram_received(self._frame(slot=1, unit=(call == 'unit')), sock)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0][4], 1)       # _slot
+                self.assertEqual(seen[0][5], call)    # _call_type
+
+
+class TestOpenBridgeDiscardLogging(unittest.TestCase):
+    """A discarded OBP frame names its cause: wrong source socket or bad HMAC."""
+
+    PASSPHRASE = TestOpenBridgeSlotAdmission.PASSPHRASE
+    _frame = TestOpenBridgeSlotAdmission._frame
+    _obp = TestOpenBridgeSlotAdmission._obp
+
+    def _discard(self, packet, sockaddr):
+        obp, seen, _ = self._obp()
+        with self.assertLogs('hblink', level='INFO') as cm:
+            obp.datagram_received(packet, sockaddr)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(cm.output), 1)
+        return cm.output[0]
+
+    def test_wrong_source_port(self):
+        ip, port = CFG['SYSTEMS']['OBP-1']['TARGET_SOCK']
+        msg = self._discard(self._frame(slot=1, unit=False), (ip, port + 1))
+        self.assertIn('unexpected source %s:%s' % (ip, port + 1), msg)
+        self.assertIn('expected TARGET_IP:TARGET_PORT %s:%s' % (ip, port), msg)
+        self.assertNotIn('HMAC', msg)
+
+    def test_bad_hmac(self):
+        sock = CFG['SYSTEMS']['OBP-1']['TARGET_SOCK']
+        frame = self._frame(slot=1, unit=False)
+        msg = self._discard(frame[:53] + bytes(20), sock)
+        self.assertIn('HMAC failed', msg)
+        self.assertNotIn('unexpected source', msg)
+
+    def test_wrong_source_and_bad_hmac_reports_source(self):
+        ip, port = CFG['SYSTEMS']['OBP-1']['TARGET_SOCK']
+        frame = self._frame(slot=1, unit=False)
+        msg = self._discard(frame[:53] + bytes(20), (ip, port + 1))
+        self.assertIn('unexpected source', msg)
+
+
+class TestOpenBridgePassphrase(unittest.TestCase):
+    """OBP PASSPHRASE is used whole as the HMAC key, up to 80 characters."""
+
+    def _parse(self, _value):
+        import configparser
+        parser = configparser.ConfigParser()
+        parser.add_section('OBP-1')
+        parser.set('OBP-1', 'PASSPHRASE', _value)
+        return config._parse_obp_passphrase(parser, 'OBP-1')
+
+    def test_short_key_unpadded(self):
+        self.assertEqual(self._parse('password'), b'password')
+
+    def test_short_key_hmac_unchanged(self):
+        # The former NUL padding to 20 bytes is HMAC-neutral (HMAC zero-pads the
+        # key to the block size), so existing short-key links still verify.
+        from hashlib import sha1
+        from hmac import new as hmac_new
+        data = bytes(53)
+        self.assertEqual(hmac_new(self._parse('password'), data, sha1).digest(),
+                         hmac_new(b'password'.ljust(20, b'\x00'), data, sha1).digest())
+
+    def test_long_key_not_truncated(self):
+        key = 'k' * 21
+        self.assertEqual(self._parse(key), key.encode())
+        self.assertEqual(self._parse('k' * 80), b'k' * 80)
+
+    def test_over_80_rejected(self):
+        with self.assertRaises(SystemExit):
+            self._parse('k' * 81)
 
 
 class TestTransportSend(unittest.TestCase):
@@ -446,7 +772,7 @@ class TestSupersessionEnd(unittest.TestCase):
         captured = []
 
         class Rep:
-            def send_bridge_event(self, data):
+            def send_bridge_event(self, data, extra=None):
                 captured.append(data.decode() if isinstance(data, (bytes, bytearray)) else data)
 
         return bridge.routerHBP('SERVER-1', cfg, Rep()), captured
