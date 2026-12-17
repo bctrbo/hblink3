@@ -182,7 +182,7 @@ class OPENBRIDGE(asyncio.DatagramProtocol):
                 _slot = 2 if (_bits & 0x80) else 1
                 if _bits & 0x40:
                     _call_type = 'unit'
-                elif (_bits & 0x23) == 0x23:
+                elif (_bits & 0x3F) == 0x23:      # data sync + data type 3 (CSBK) only
                     _call_type = 'vcsbk'
                 else:
                     _call_type = 'group'
@@ -459,7 +459,7 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                 _slot = 2 if (_bits & 0x80) else 1
                 if _bits & 0x40:
                     _call_type = 'unit'
-                elif (_bits & 0x23) == 0x23:
+                elif (_bits & 0x3F) == 0x23:      # data sync + data type 3 (CSBK) only
                     _call_type = 'vcsbk'
                 else:
                     _call_type = 'group'
@@ -696,7 +696,7 @@ class HBSYSTEM(asyncio.DatagramProtocol):
                     _slot = 2 if (_bits & 0x80) else 1
                     if _bits & 0x40:
                         _call_type = 'unit'
-                    elif (_bits & 0x23) == 0x23:
+                    elif (_bits & 0x3F) == 0x23:      # data sync + data type 3 (CSBK) only
                         _call_type = 'vcsbk'
                     else:
                         _call_type = 'group'
