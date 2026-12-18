@@ -216,6 +216,22 @@ class TestReply(unittest.TestCase):
         names, _ = reached(self.w)
         self.assertNotIn('SERVER-1', names)
 
+    def test_a_reply_is_reported_as_a_tx_leg_on_the_repeater(self):
+        self.hear()
+        self.rep.events.clear()
+        sid = self.reply()
+        self.assertEqual(self.rep.events, ['UNIT DATA,START,TX,SERVER-1,{},302999,302999,1,3027083'.format(sid)])
+        self.w.clock.tick(bridge.DATA_TIMEOUT + 1)
+        bridge.trim_data(self.w.clock())
+        tx = [e for e in self.rep.events if ',TX,' in e]     # the heard call's RX END too
+        self.assertEqual(len(tx), 2)
+        self.assertTrue(tx[1].startswith('UNIT DATA,END,TX,SERVER-1,{},302999,302999,1,3027083,'.format(sid)))
+
+    def test_a_dropped_reply_is_not_reported(self):
+        self.rep.events.clear()
+        self.reply(radio=3029999)
+        self.assertEqual(self.rep.events, [])
+
     def test_a_reply_never_reaches_the_service_or_the_bridges(self):
         self.hear()
         self.reply()

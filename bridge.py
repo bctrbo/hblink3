@@ -643,6 +643,7 @@ def reply_data(_router, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype
             logger.info('(%s) *DATA REPLY* STREAM ID: %s SUB: %s -> UNIT %s (%s), %s TS%s', _router._system,
                         int_id(_stream_id), int_id(_rf_src), _radio, get_alias(_dst_id, subscriber_ids),
                         _where['SYSTEM'], _where['SLOT'])
+            report_reply(_router, _stream_id, _held, 'START')
     _held['LAST'] = _now
     _held['FRAMES'] += 1
     _target = systems.get(_held['TO']) if _held['TO'] else None
@@ -651,6 +652,24 @@ def reply_data(_router, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype
         _out[15] = (_out[15] & 0x7F) | (0x80 if _held['SLOT'] == 2 else 0)
         _target.send_system(bytes(_out))
     return True
+
+
+def report_reply(_router, _stream_id, _held, _action):
+    # A data service's call that went out to a repeater (the reply path): a TX leg on that
+    # repeater's system, as a bridged call's, so the monitor can show what a data service
+    # put on the air. A dropped reply never went out and is not reported. peer = the
+    # service's own radio ID (the call's origin).
+    if not CONFIG['REPORTS']['REPORT'] or _router._report is None or not _held.get('TO'):
+        return
+    _csv = 'UNIT DATA,{},TX,{},{},{},{},{},{}'.format(
+        _action, _held['TO'], int_id(_stream_id), int_id(_held['RFS']), int_id(_held['RFS']),
+        _held['SLOT'], int_id(_held['DST']))
+    if _action == 'END':
+        _csv += ',{:.2f}'.format(_held['LAST'] - _held['START'])
+    try:
+        _router._report.send_bridge_event(_csv.encode(encoding='utf-8', errors='ignore'))
+    except Exception:
+        logger.exception('(REPORT) data reply event not sent')
 
 
 def report_data(_router, _stream_id, _held, _action):
@@ -676,6 +695,7 @@ def trim_data(_now):
         for _sid in [k for k, v in _streams.items() if v['LAST'] < _now - DATA_TIMEOUT]:
             _held = _streams.pop(_sid)
             if _held.get('REPLY'):              # logged at its start; not a received call
+                report_reply(_router, _sid, _held, 'END')
                 continue
             logger.info('(%s) *DATA END* STREAM ID: %s SUB: %s -> %s, %s frames, Duration: %.2f',
                         _name, int_id(_sid), int_id(_held['RFS']), _held['TO'], _held['FRAMES'],
