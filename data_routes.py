@@ -12,8 +12,13 @@
 # DST    the destination ID, 1..16777215: a talkgroup (group call) or a radio ID (private).
 # CALL   'group', 'unit' (private) or 'any'.
 # SLOTS  the timeslots it is accepted on, a non-empty subset of [1, 2].
-# TO     the SERVER system the frames go to. A frame received on TO itself is never matched
-#        (the service does not talk back here).
+# TO     the SERVER system the frames go to. A frame received on TO itself is never matched.
+#
+# The reply path (bridge.reply_data): a private (unit) data call that a service sends
+# from its own system goes back to the radio it names -- to the system and slot that
+# radio last sent a routed data call from, within REPLY_TIME -- and nowhere else. That is
+# how gpsgate answers MOTOTRBO radios (ARS registration, link ACKs, LRRP requests). A
+# radio never heard is not reached: the frames are dropped.
 #
 # Reloaded with the rest of rules.py on SIGHUP (bridge.reload_rules): a bad list keeps the
 # running rules, as for BRIDGES, SCHEDULES and BLOCKS.
@@ -75,12 +80,17 @@ class Table:
                 for c in calls:
                     self._map[(r['DST'], c, s)] = r['TO']
         self._n = len(list(routes))
+        self._services = frozenset(self._map.values())
 
     def __len__(self):
         return self._n
 
     def __bool__(self):
         return bool(self._map)
+
+    def services(self):
+        """The systems data is routed to (the only ones whose data calls are replies)."""
+        return self._services
 
     def match(self, system, dst, call_type, slot):
         """The SERVER system a frame goes to, or None. Never back to where it came from."""

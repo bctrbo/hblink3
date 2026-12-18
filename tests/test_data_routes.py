@@ -154,6 +154,75 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(reached(self.w), ([], 0))
 
 
+class TestReply(unittest.TestCase):
+    """The reply path: the service's private data to a radio goes where the radio was heard."""
+
+    def setUp(self):
+        self.w, self.rep = world()
+        bridge.DATA_REPLY.clear()
+        set_routes(route(302999))
+
+    def hear(self, radio=3027083, src='SERVER-1', slot=1):
+        data_call(self.w, src, 302999, unit=True, slot=slot, rf_src=radio)
+        self.w.captures.clear()
+
+    def reply(self, radio=3027083, slot=1, blocks=3):
+        return data_call(self.w, GPS, radio, unit=True, slot=slot, rf_src=302999, blocks=blocks)
+
+    def test_reply_goes_to_where_the_radio_was_heard(self):
+        self.hear(src='OBP-1')
+        self.reply()
+        self.assertEqual(reached(self.w), (['OBP-1'], 6))
+
+    def test_reply_takes_the_radios_slot(self):
+        self.hear(slot=2)
+        self.reply(slot=1)
+        self.assertEqual({name for name, _ in self.w.captures}, {'SERVER-1'})
+        self.assertTrue(all(pkt[15] & 0x80 for _, pkt in self.w.captures))
+        self.assertTrue(all(pkt[15] & 0x40 for _, pkt in self.w.captures))
+
+    def test_frames_otherwise_unchanged(self):
+        self.hear()
+        sid = self.reply(blocks=1)
+        self.assertTrue(all(pkt[16:20] == sid.to_bytes(4, 'big') for _, pkt in self.w.captures))
+
+    def test_a_radio_never_heard_is_not_reached(self):
+        self.reply(radio=3029999)
+        self.assertEqual(reached(self.w), ([], 0))
+
+    def test_a_radio_heard_too_long_ago_is_not_reached(self):
+        self.hear()
+        self.w.clock.tick(bridge.REPLY_TIME + 1)
+        self.reply()
+        self.assertEqual(reached(self.w), ([], 0))
+
+    def test_a_busy_slot_drops_the_reply(self):
+        self.hear()
+        self.w.clock.tick(10)
+        _sid[0] += 1
+        _full_call(self.w, 'SERVER-1', rf_src=bytes_3(3027001), dst=bytes_3(3100), peer=bytes_4(302719),
+                   slot=1, stream_id=_sid[0].to_bytes(4, 'big'))
+        self.w.captures.clear()
+        sid = _sid[0] + 1
+        _sid[0] = sid
+        kw = dict(rf_src=bytes_3(302999), dst=bytes_3(3027083), peer=bytes_4(13027162), slot=1,
+                  stream_id=sid.to_bytes(4, 'big'), call_type='unit', frame_type=2)
+        self.w.feed(GPS, dtype_vseq=DATA_HEADER, seq=0, **kw)     # no tick: the voice call just ended
+        self.assertEqual(reached(self.w), ([], 0))
+
+    def test_only_from_the_service(self):
+        self.hear()
+        data_call(self.w, 'SERVER-2' if GPS != 'SERVER-2' else 'OBP-2', 3027083, unit=True, rf_src=302999)
+        names, _ = reached(self.w)
+        self.assertNotIn('SERVER-1', names)
+
+    def test_a_reply_never_reaches_the_service_or_the_bridges(self):
+        self.hear()
+        self.reply()
+        names, _ = reached(self.w)
+        self.assertEqual(names, ['SERVER-1'])
+
+
 class TestReports(unittest.TestCase):
 
     def setUp(self):

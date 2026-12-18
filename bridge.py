@@ -560,6 +560,12 @@ def trim_blocked(_now):
 # ordinary stream events with call type 'GROUP DATA' / 'UNIT DATA', so the monitor can
 # tell data from voice.
 DATA_TIMEOUT = 2.0
+# Reply path: where each radio last sent a routed data call from (radio ID -> system,
+# slot, service, time), kept REPLY_TIME seconds. A position-reporting radio refreshes it
+# with every report; a MOTOTRBO radio at least with its ARS registration (~30 min).
+REPLY_TIME = 3600
+REPLY_BUSY_S = 1.0              # a slot that carried another stream this recently is busy
+DATA_REPLY = {}
 
 
 def is_data_frame(_frame_type, _dtype_vseq):
@@ -572,13 +578,21 @@ def route_data(_router, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_ty
     if _call_type not in ('group', 'unit'):
         return False
     _held = _router.DATA_STREAMS.get(_stream_id)
+    if _held is not None and _held.get('REPLY'):
+        return reply_data(_router, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data)
     if _held is None:
         if not DATA_ROUTES:
+            return False
+        if _router._system in DATA_ROUTES.services():
+            if _call_type == 'unit' and is_data_frame(_frame_type, _dtype_vseq):
+                return reply_data(_router, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq,
+                                  _stream_id, _data)
             return False
         _to = DATA_ROUTES.match(_router._system, int_id(_dst_id), _call_type, _slot)
         if _to is None:
             return False
         _now = time()
+        DATA_REPLY[int_id(_rf_src)] = {'SYSTEM': _router._system, 'SLOT': _slot, 'SERVICE': _to, 'TIME': _now}
         _held = _router.DATA_STREAMS[_stream_id] = {
             'TO': _to, 'START': _now, 'LAST': _now, 'PEER': _peer_id, 'RFS': _rf_src,
             'DST': _dst_id, 'SLOT': _slot, 'FRAMES': 0,
@@ -592,6 +606,50 @@ def route_data(_router, _peer_id, _rf_src, _dst_id, _slot, _call_type, _frame_ty
     _target = systems.get(_held['TO'])
     if _target is not None:
         _target.send_system(_data)
+    return True
+
+
+def reply_data(_router, _rf_src, _dst_id, _slot, _call_type, _frame_type, _dtype_vseq, _stream_id, _data):
+    # A data service's private data call to a radio (rules.py DATA_ROUTES reply path): to
+    # the system and slot the radio last sent routed data from, frame for frame, the slot
+    # bit set to that slot. Never bridged, never anywhere else: a radio not heard within
+    # REPLY_TIME, heard through another service, or a busy slot drops the call (the
+    # service sends again).
+    _held = _router.DATA_STREAMS.get(_stream_id)
+    _now = time()
+    if _held is None:
+        _radio = int_id(_dst_id)
+        _where = DATA_REPLY.get(_radio)
+        _why = None
+        if _where is None or _where['TIME'] < _now - REPLY_TIME:
+            _why = 'radio not heard within {} s'.format(REPLY_TIME)
+        elif _where['SERVICE'] != _router._system:
+            _why = 'radio last heard through {}'.format(_where['SERVICE'])
+        elif _where['SYSTEM'] not in systems:
+            _why = 'system {} gone'.format(_where['SYSTEM'])
+        else:
+            _st = getattr(systems[_where['SYSTEM']], 'STATUS', {}).get(_where['SLOT'])
+            if _st and ((_st['RX_TIME'] > _now - REPLY_BUSY_S and _st['RX_STREAM_ID'] != _stream_id)
+                        or (_st['TX_TIME'] > _now - REPLY_BUSY_S and _st['TX_STREAM_ID'] != _stream_id)):
+                _why = '{} TS{} busy'.format(_where['SYSTEM'], _where['SLOT'])
+        _held = _router.DATA_STREAMS[_stream_id] = {
+            'REPLY': True, 'TO': None if _why else _where['SYSTEM'], 'SLOT': _where['SLOT'] if _where else _slot,
+            'START': _now, 'LAST': _now, 'PEER': b'', 'RFS': _rf_src, 'DST': _dst_id, 'FRAMES': 0,
+            'TYPE': 'UNIT DATA'}
+        if _why:
+            logger.info('(%s) *DATA REPLY DROPPED* STREAM ID: %s SUB: %s -> UNIT %s: %s', _router._system,
+                        int_id(_stream_id), int_id(_rf_src), _radio, _why)
+        else:
+            logger.info('(%s) *DATA REPLY* STREAM ID: %s SUB: %s -> UNIT %s (%s), %s TS%s', _router._system,
+                        int_id(_stream_id), int_id(_rf_src), _radio, get_alias(_dst_id, subscriber_ids),
+                        _where['SYSTEM'], _where['SLOT'])
+    _held['LAST'] = _now
+    _held['FRAMES'] += 1
+    _target = systems.get(_held['TO']) if _held['TO'] else None
+    if _target is not None:
+        _out = bytearray(_data)
+        _out[15] = (_out[15] & 0x7F) | (0x80 if _held['SLOT'] == 2 else 0)
+        _target.send_system(bytes(_out))
     return True
 
 
@@ -617,6 +675,8 @@ def trim_data(_now):
             continue
         for _sid in [k for k, v in _streams.items() if v['LAST'] < _now - DATA_TIMEOUT]:
             _held = _streams.pop(_sid)
+            if _held.get('REPLY'):              # logged at its start; not a received call
+                continue
             logger.info('(%s) *DATA END* STREAM ID: %s SUB: %s -> %s, %s frames, Duration: %.2f',
                         _name, int_id(_sid), int_id(_held['RFS']), _held['TO'], _held['FRAMES'],
                         _held['LAST'] - _held['START'])
