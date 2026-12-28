@@ -91,3 +91,21 @@ BLOCKS = [
 #   {'ID': 1, 'SRC': [(3120101, 3120101)], 'SYSTEMS': [], 'UNTIL': None},
 #   {'ID': 2, 'SRC': [(3129000, 3129099)], 'SYSTEMS': ['MASTER-1'], 'UNTIL': 1767225600},
 ]
+
+'''
+PRIORITY (optional, ve7cnc fork; priority.py): which talkgroup gets a repeater's timeslot
+when two want it. Levels are 0 (most important) to 99. Network calls only: a radio keyed
+into the repeater is never cut. Reloaded on SIGHUP with the rest of this file.
+
+    DEFAULT    level of a talkgroup not listed under SYSTEMS
+    EMERGENCY  levels 0..EMERGENCY are emergency traffic
+    HIGH       levels up to this mute the slot for less important calls after them
+    MUTE       how long, in seconds (0 = no mute)
+    INTERRUPT  True: an emergency call cuts a less important network call mid-transmission
+    GAP        silence between the end of the cut call and the emergency call, seconds
+    SYSTEMS    {system: {(timeslot, tgid): level}}; others stay first come, first served
+'''
+PRIORITY = {
+#   'DEFAULT': 50, 'EMERGENCY': 9, 'HIGH': 39, 'MUTE': 180, 'INTERRUPT': False, 'GAP': 1.0,
+#   'SYSTEMS': {'MASTER-1': {(1, 3120): 20, (1, 9998): 80}},
+}

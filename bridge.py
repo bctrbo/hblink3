@@ -42,11 +42,13 @@ import asyncio
 from hblink import HBSYSTEM, OPENBRIDGE, systems, hblink_handler, ReportServer, config_reports, REPORT_OPCODES, mk_aliases, run_periodic
 from dmr_utils3.utils import bytes_3, int_id, get_alias
 from dmr_utils3 import decode, bptc, const
+from dmr_utils3.const import SLOT_TYPE, BS_DATA_SYNC
 import config
 import log
 import schedules
 import blocks
 import data_routes
+import priority
 from const import *
 # The module needs logging, but handlers, etc. are controlled by the parent
 import logging
@@ -74,6 +76,8 @@ SCHEDULES = []
 BLOCKS = blocks.Table()
 # rules.py's DATA_ROUTES (data_routes.py): data calls handed one way to a data service.
 DATA_ROUTES = data_routes.Table()
+# rules.py's PRIORITY (priority.py): who gets a repeater's timeslot, compiled for lookup.
+PRIORITY = priority.Table()
 
 # Routing indexes derived from BRIDGES once at startup by index_bridges(). They
 # turn the per-frame "which bridges does this source feed?" question into an O(1)
@@ -287,8 +291,17 @@ def load_data_routes(_rules_module):
     return data_routes.Table(_routes)
 
 
+def load_priority(_rules_module):
+    # rules.py's optional PRIORITY (priority.py): a bad table is a bad rules file.
+    _table = getattr(_rules_module, 'PRIORITY', {}) or {}
+    _errs = priority.check(_table, set(CONFIG['SYSTEMS']))
+    if _errs:
+        sys.exit('ERROR: PRIORITY in rules.py: ' + '; '.join(_errs))
+    return priority.Table(_table)
+
+
 def reload_rules(_path=None):
-    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS, DATA_ROUTES
+    global BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS, DATA_ROUTES, PRIORITY
     _path = _path or cli_args.RULES_FILE
     try:
         _module = load_rules_module(_path)
@@ -298,6 +311,7 @@ def reload_rules(_path=None):
         _sched = load_schedules(_module)
         _blocks = load_blocks(_module)
         _droutes = load_data_routes(_module)
+        _prio = load_priority(_module)
     except SystemExit as _exc:
         logger.error('(ROUTER) RULES RELOAD FAILED: %s -- keeping the previous rules', _exc)
         return False
@@ -306,7 +320,7 @@ def reload_rules(_path=None):
                      type(_exc).__name__, _exc)
         return False
     BRIDGES, BRIDGE_SRC_INDEX, BRIDGE_BY_SYSTEM, UNIT, SCHEDULES, BLOCKS = _new, _src, _by, _unit, _sched, _blocks
-    DATA_ROUTES = _droutes
+    DATA_ROUTES, PRIORITY = _droutes, _prio
     logger.info('(ROUTER) RULES RELOADED from %s: %s bridges, %s members, %s timers carried over, %s schedules, %s blocks, %s data routes',
                 _path, len(_new), sum(len(_m) for _m in _new.values()), _kept, len(_sched), len(_blocks), len(_droutes))
     apply_schedules(time())               # a window already open takes effect now, not next pass
@@ -415,6 +429,7 @@ def stream_trimmer_loop():
     _now = time()
     trim_blocked(_now)
     trim_data(_now)
+    trim_denied(_now)
 
     for system in systems:
         # HBP systems, server and outbound
@@ -703,6 +718,57 @@ def trim_data(_now):
             report_data(_router, _sid, _held, 'END')
 
 
+# ---- calls a repeater did not get (contention and priority) ----
+# A network voice call kept off a repeater's timeslot, or cut there, because of another
+# talkgroup. One 'stream_denied' event per call and repeater, sent once it is over: how
+# long it was kept off, why, which talkgroup had the slot, and whether the repeater got
+# the rest of it after all ('joined'). Never a stream event: nothing was transmitted.
+#   busy         another talkgroup's network call was on the slot
+#   local        a radio was keyed into the repeater on another talkgroup
+#   hold         another talkgroup's hang time
+#   muted        a more important talkgroup was there within PRIORITY's MUTE
+#   interrupted  it was on the air, and an emergency call cut it
+#   gap          an emergency call that ended within the silence before it
+GAP_GUARD = 1.0              # an interruption's mute outlasts its gap by this, even with MUTE 0
+DENIED_TIMEOUT = 2.0         # seconds without a frame before a denied call is over
+
+
+def is_voice_frame(_frame_type, _dtype_vseq):
+    return _frame_type in (HBPF_VOICE, HBPF_VOICE_SYNC) or (
+        _frame_type == HBPF_DATA_SYNC and _dtype_vseq == HBPF_SLT_VHEAD)
+
+
+def close_denied(_router, _key, _joined):
+    _d = _router.DENIED.pop(_key, None)
+    if _d is None:
+        return
+    _slot, _stream_id = _key
+    if _joined and _d['WHY'] == 'gap':
+        return                      # an emergency call that waited out its own gap
+    _secs = _d['LAST'] - _d['START']
+    logger.info('(%s) *CALL NOT CARRIED* STREAM ID: %s SUB: %s TGID %s, TS %s, %s by TGID %s, %.2f s%s',
+                _router._system, int_id(_stream_id), int_id(_d['RFS']), int_id(_d['DST']), _slot,
+                _d['WHY'], int_id(_d['BY']), _secs, ', then joined' if _joined else '')
+    if not CONFIG['REPORTS']['REPORT'] or _router._report is None:
+        return
+    try:
+        _router._report.send_denied({
+            'type': 'stream_denied', 'system': _router._system, 'stream_id': int_id(_stream_id),
+            'peer': int_id(_d['PEER']), 'src': int_id(_d['RFS']), 'slot': _slot,
+            'dst': int_id(_d['DST']), 'why': _d['WHY'], 'by': int_id(_d['BY']),
+            'duration': round(_secs, 2), 'joined': _joined})
+    except Exception:
+        logger.exception('(REPORT) denied-call event not sent')
+
+
+def trim_denied(_now):
+    for _router in systems.values():
+        _denied = getattr(_router, 'DENIED', None)
+        if _denied:
+            for _key in [k for k, v in _denied.items() if v['LAST'] < _now - DENIED_TIMEOUT]:
+                close_denied(_router, _key, False)
+
+
 class routerOBP(OPENBRIDGE):
 
     def __init__(self, _name, _config, _report):
@@ -985,6 +1051,12 @@ class routerHBP(HBSYSTEM):
         self.name = _name
         self.BLOCKED = {}           # stream id -> a blocked stream (check_blocked)
         self.DATA_STREAMS = {}      # stream id -> a data call being handed to a data service (route_data)
+        self.DENIED = {}            # (slot, stream id) -> a call kept off this repeater (deny)
+        # Per timeslot, what PRIORITY remembers: the mute a high or emergency call left
+        # (its level, talkgroup, stream, when it ends, the talkgroups keyed locally since),
+        # and until when the slot is kept silent after an interruption.
+        self.MUTE = {1: None, 2: None}
+        self.GAP_UNTIL = {1: 0.0, 2: 0.0}
 
         # list of self._targets for unit (subscriber, private) calls
         self._targets = []
@@ -1197,6 +1269,9 @@ class routerHBP(HBSYSTEM):
                 _cur = '{:.1f}'.format(-_st['RX_RSSI_CUR']) if _st['RX_RSSI_CUR'] else ''
                 self._report.send_bridge_event('GROUP VOICE,UPDATE,RX,{},{},{},{},{},{},{:.2f}{}'.format(self._system, int_id(_stream_id), int_id(_peer_id), int_id(_rf_src), _slot, int_id(_dst_id), pkt_time - _st['RX_START'], event_extras(_cur, loss_code_pct(_st['RX_LOSS']))).encode(encoding='utf-8', errors='ignore'))
 
+        if is_voice_frame(_frame_type, _dtype_vseq):
+            self.note_mute(_slot, _dst_id, _stream_id, pkt_time, _local=True)
+
         # Hand each active target the frame; the target system applies its own
         # admission/contention policy and egress framing (see bridge_group).
         _src_lc = self.STATUS[_slot]['RX_LC']
@@ -1277,6 +1352,104 @@ class routerHBP(HBSYSTEM):
     def should_log_contention(self, _stream_id, _slot, _frame_type, _dtype_vseq):
         return _frame_type == HBPF_DATA_SYNC and _dtype_vseq == HBPF_SLT_VHEAD and self.STATUS[_slot]['RX_STREAM_ID'] != _stream_id
 
+    # ---- PRIORITY (priority.py) on one of this repeater's timeslots ----
+
+    # Why a network frame for _tgid may not have the slot now: (reason, the talkgroup in
+    # the way), or None. Interrupts a call on the way if that is what PRIORITY says.
+    # Without a PRIORITY for this system: busy or in hang time = no, whoever it is.
+    def contended(self, _tgid, _ts, _voice, _now):
+        _st = self.STATUS[_ts]
+        _hang = self._config['GROUP_HANGTIME']
+        _ranked = PRIORITY.covers(self._system)
+        _level = PRIORITY.level(self._system, _ts, _tgid) if _ranked else None
+
+        if _ranked:
+            _mute = self.MUTE[_ts]
+            if (_mute and _now < _mute['UNTIL'] and _tgid != _mute['TGID']
+                    and _level > _mute['LEVEL'] and _tgid not in _mute['LIFTED']):
+                return 'muted', _mute['TGID']
+
+        # A radio keyed into the repeater, or its talkgroup's hang time
+        if _tgid != _st['RX_TGID'] and (_now - _st['RX_TIME']) < _hang:
+            if not _st['RX_TERMINATED']:
+                return 'local', _st['RX_TGID']
+            if not (_ranked and _voice and self.outranks(_level, _ts, _st['RX_TGID'])):
+                return 'hold', _st['RX_TGID']
+
+        # Another talkgroup's network call, or its hang time
+        if _tgid != _st['TX_TGID'] and (_now - _st['TX_TIME']) < _hang:
+            _wins = _ranked and _voice and self.outranks(_level, _ts, _st['TX_TGID'])
+            if not _st['TX_TERMINATED']:
+                if not (_wins and PRIORITY.interrupt and _level <= PRIORITY.emergency):
+                    return 'busy', _st['TX_TGID']
+                self.interrupt(_ts, _tgid, _level, _now)
+            elif not _wins:
+                return 'hold', _st['TX_TGID']
+
+        # The silence after an interruption: the emergency call itself waits it out
+        if _now < self.GAP_UNTIL[_ts]:
+            return 'gap', _st['TX_TGID']
+        return None
+
+    # Is _level more important than the talkgroup _held on this slot? Never for one that is
+    # on none of this system's bridges (a local talkgroup): PRIORITY does not rank it.
+    def outranks(self, _level, _ts, _held):
+        return ((self._system, _ts, _held) in BRIDGE_SRC_INDEX
+                and _level < PRIORITY.level(self._system, _ts, _held))
+
+    # A voice frame of _tgid is on the slot, keyed locally or sent to it: start or extend
+    # the mute if it is high or emergency; a less important one keyed locally is let
+    # through a mute that is not an emergency's.
+    def note_mute(self, _ts, _tgid, _stream_id, _now, _local=False):
+        if not PRIORITY.mute or not PRIORITY.covers(self._system):
+            return
+        _level = PRIORITY.level(self._system, _ts, _tgid)
+        _mute = self.MUTE[_ts]
+        if _mute and _now >= _mute['UNTIL']:
+            _mute = self.MUTE[_ts] = None
+        if _mute and _level > _mute['LEVEL']:
+            if _local and _mute['LEVEL'] > PRIORITY.emergency:
+                _mute['LIFTED'].add(_tgid)
+            return
+        if _level > PRIORITY.high or (self._system, _ts, _tgid) not in BRIDGE_SRC_INDEX:
+            return
+        if _mute and _mute['TGID'] == _tgid and _mute['STREAM'] == _stream_id:
+            _mute['UNTIL'] = _now + PRIORITY.mute
+            return
+        self.MUTE[_ts] = {'LEVEL': _level, 'TGID': _tgid, 'STREAM': _stream_id,
+                          'UNTIL': _now + PRIORITY.mute, 'LIFTED': set()}
+
+    # Remember that a call was kept off this repeater (reported once it is over).
+    def deny(self, _ts, _stream_id, _peer_id, _rf_src, _tgid, _why, _by, _now):
+        _d = self.DENIED.get((_ts, _stream_id))
+        if _d is None:
+            self.DENIED[(_ts, _stream_id)] = {'START': _now, 'LAST': _now, 'PEER': _peer_id, 'RFS': _rf_src,
+                                              'DST': _tgid, 'WHY': _why, 'BY': _by}
+        else:
+            _d['LAST'] = _now
+
+    # An emergency call takes the slot from the network call being sent: end that call
+    # properly (a voice terminator, so the repeater does not see two calls run together),
+    # then keep the slot silent for GAP seconds. The mute starts here, so what is left of
+    # the call that was cut cannot come back in the gap or before the mute is over.
+    def interrupt(self, _ts, _tgid, _level, _now):
+        _st = self.STATUS[_ts]
+        _old, _stream_id = _st['TX_TGID'], _st['TX_STREAM_ID']
+        logger.info('(%s) *CALL INTERRUPTED* STREAM ID: %s SUB: %s TGID %s, TS %s, by emergency TGID %s',
+                    self._system, int_id(_stream_id), int_id(_st['TX_RFS']), int_id(_old), _ts, int_id(_tgid))
+        _t = _st['TX_T_LC']
+        _pkt = _t[0:98] + SLOT_TYPE['VOICE_LC_TERM'][:10] + BS_DATA_SYNC + SLOT_TYPE['VOICE_LC_TERM'][-10:] + _t[98:197]
+        self.send_system(b''.join([b'DMRD', b'\x00', _st['TX_RFS'], _old, _st['TX_PEER'],
+                                   bytes([(0x80 if _ts == 2 else 0) | HBPF_DATA_SYNC << 4 | HBPF_SLT_VTERM]),
+                                   _stream_id, _pkt.tobytes(), b'\x00\x00']))
+        _st['TX_TERMINATED'] = True
+        if CONFIG['REPORTS']['REPORT']:
+            self._report.send_bridge_event('GROUP VOICE,END,TX,{},{},{},{},{},{},{:.2f}'.format(self._system, int_id(_stream_id), int_id(_st['TX_PEER']), int_id(_st['TX_RFS']), _ts, int_id(_old), _now - _st['TX_START']).encode(encoding='utf-8', errors='ignore'))
+        self.deny(_ts, _stream_id, _st['TX_PEER'], _st['TX_RFS'], _old, 'interrupted', _tgid, _now)
+        self.GAP_UNTIL[_ts] = _now + PRIORITY.gap
+        self.MUTE[_ts] = {'LEVEL': _level, 'TGID': _tgid, 'STREAM': None,
+                          'UNTIL': _now + max(PRIORITY.mute, PRIORITY.gap + GAP_GUARD), 'LIFTED': set()}
+
     # Forward a bridged group frame INTO this HBP repeater system (this system is
     # the target). HBP timeslots carry one stream at a time, so this applies the
     # contention/group-hangtime policy and preserves the BER/RSSI trailer.
@@ -1293,14 +1466,16 @@ class routerHBP(HBSYSTEM):
         _target_status = self.STATUS
         _ts = _target['TS']
         # BEGIN STANDARD CONTENTION HANDLING -- drop the frame if the target slot
-        # is busy with, or in group hangtime for, a different call.
-        if ((_target['TGID'] != _target_status[_ts]['RX_TGID']) and ((_pkt_time - _target_status[_ts]['RX_TIME']) < self._config['GROUP_HANGTIME'])):
+        # is busy with, or in group hangtime for, a different call. PRIORITY decides
+        # whether a more important call may have it anyway (contended).
+        _voice = is_voice_frame(_frame_type, _dtype_vseq)
+        _refused = self.contended(_target['TGID'], _ts, _voice, _pkt_time)
+        if _refused:
+            _why, _by = _refused
+            if _voice:
+                self.deny(_ts, _stream_id, _peer_id, _rf_src, _target['TGID'], _why, _by, _pkt_time)
             if _src.should_log_contention(_stream_id, _slot, _frame_type, _dtype_vseq):
-                logger.info('(%s) Call not routed to TGID %s, target active or in group hangtime: HBSystem: %s, TS: %s, TGID: %s', _src._system, int_id(_target['TGID']), _target['SYSTEM'], _ts, int_id(_target_status[_ts]['RX_TGID']))
-            return
-        if ((_target['TGID'] != _target_status[_ts]['TX_TGID']) and ((_pkt_time - _target_status[_ts]['TX_TIME']) < self._config['GROUP_HANGTIME'])):
-            if _src.should_log_contention(_stream_id, _slot, _frame_type, _dtype_vseq):
-                logger.info('(%s) Call not routed to TGID%s, target in group hangtime: HBSystem: %s, TS: %s, TGID: %s', _src._system, int_id(_target['TGID']), _target['SYSTEM'], _ts, int_id(_target_status[_ts]['TX_TGID']))
+                logger.info('(%s) Call not routed to TGID %s, target %s: HBSystem: %s, TS: %s, TGID: %s', _src._system, int_id(_target['TGID']), 'in group hangtime' if _why == 'hold' else _why, _target['SYSTEM'], _ts, int_id(_by))
             return
         if (_target['TGID'] == _target_status[_ts]['RX_TGID']) and ((_pkt_time - _target_status[_ts]['RX_TIME']) < STREAM_TO):
             if _src.should_log_contention(_stream_id, _slot, _frame_type, _dtype_vseq):
@@ -1310,6 +1485,11 @@ class routerHBP(HBSYSTEM):
             if _src.should_log_contention(_stream_id, _slot, _frame_type, _dtype_vseq):
                 logger.info('(%s) Call not routed for subscriber %s, call route in progress on target: HBSystem: %s, TS: %s, TGID: %s, SUB: %s', _src._system, int_id(_rf_src), _target['SYSTEM'], _ts, int_id(_target_status[_ts]['TX_TGID']), int_id(_target_status[_ts]['TX_RFS']))
             return
+
+        if self.DENIED and (_ts, _stream_id) in self.DENIED:
+            close_denied(self, (_ts, _stream_id), True)
+        if _voice:
+            self.note_mute(_ts, _target['TGID'], _stream_id, _pkt_time)
 
         # Is this a new call stream on the target slot?
         if (_target_status[_ts]['TX_STREAM_ID'] != _stream_id):
@@ -1510,6 +1690,10 @@ class BridgeReportServer(ReportServer):
         # A blocked key-up (check_blocked): its own event type, never a stream event.
         self._send_json(_event)
 
+    def send_denied(self, _event):
+        # A call kept off a repeater (close_denied): likewise its own event type.
+        self._send_json(_event)
+
     def send_bridge_event(self, _data):
         # Call sites pass a CSV string; convert to a JSON stream event.
         # CSV: call_type,action,trx,system,stream_id,peer,src,slot,dst[,duration[,rssi[,loss[,loss_src]]]]
@@ -1629,6 +1813,10 @@ if __name__ == '__main__':
     # One-way data routes (optional; data_routes.py)
     DATA_ROUTES = load_data_routes(rules_module)
     logger.info('(ROUTER) %s data route(s) loaded', len(DATA_ROUTES))
+
+    # Talkgroup priorities (optional; priority.py)
+    PRIORITY = load_priority(rules_module)
+    logger.info('(ROUTER) talkgroup priorities loaded for %s system(s)', len(PRIORITY))
 
     # The asyncio entry point: signal handling, reporting, a UDP endpoint for each
     # enabled system, and the rule-timer / stream-trimmer periodic tasks.
